@@ -1,0 +1,11 @@
+"""Offline placeholder settings; not verified against the Grand Prix prototype."""
+
+CAMERA_WIDTH = 96
+CAMERA_HEIGHT = 64
+CAMERA_HORIZONTAL_FOV_DEG = 90.0
+CAMERA_PITCH_DOWN_DEG = 16.0
+CAMERA_HEIGHT_M = 1.2
+TARGET_SPEED_MPS = 7.0
+ACCELERATION_MPS2 = 4.0
+DT_S = 0.1
+MAX_STEPS = 400
