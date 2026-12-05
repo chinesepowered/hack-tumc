@@ -373,7 +373,7 @@ class Driver:
             if grip is not None and grip < 0.92 and abs(steering) > 0.08:
                 corner_weight = min(1.0, (abs(steering) - 0.08) / 0.22)
                 grip_scale = 1.0 - corner_weight * (1.0 - float(np.sqrt(max(0.45, float(grip)))))
-                target_speed = max(1.2, target_speed * grip_scale)
+                target_speed = min(target_speed, max(0.8, target_speed * grip_scale))
 
         # Conservative radar collision avoidance & overtaking assist (no-op in solo runs)
         opponents = getattr(observation, "opponents", ())
