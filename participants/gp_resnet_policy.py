@@ -264,11 +264,13 @@ class GrandPrixFastStudent(nn.Module):
     def __init__(
         self,
         channels: tuple[int, int, int] = (32, 64, 128),
+        blocks: tuple[int, int, int] = (1, 1, 1),
         spatial_grid: tuple[int, int] = (4, 8),
         dropout: float = 0.0,
     ) -> None:
         super().__init__()
         c1, c2, c3 = channels
+        b1, b2, b3 = blocks
         self.spatial_grid = tuple(spatial_grid)
         self.stem = nn.Sequential(
             nn.Conv2d(3, c1, kernel_size=5, stride=2, padding=2, bias=False),
@@ -276,9 +278,9 @@ class GrandPrixFastStudent(nn.Module):
             nn.ReLU(inplace=True),
             nn.MaxPool2d(kernel_size=3, stride=2, padding=1),
         )
-        self.layer1 = _make_layer(c1, c1, 1, stride=1)
-        self.layer2 = _make_layer(c1, c2, 1, stride=2)
-        self.layer3 = _make_layer(c2, c3, 1, stride=2)
+        self.layer1 = _make_layer(c1, c1, b1, stride=1)
+        self.layer2 = _make_layer(c1, c2, b2, stride=2)
+        self.layer3 = _make_layer(c2, c3, b3, stride=2)
         self.spatial_proj = nn.Sequential(
             nn.Conv2d(c3, 16, kernel_size=1, bias=False),
             nn.BatchNorm2d(16),
@@ -596,7 +598,10 @@ class Driver:
                 has_aux = any(k.startswith("aux_head.") for k in raw_state)
                 if arch.startswith("fast-student"):
                     chs = tuple(int(c) for c in payload.get("channels", (32, 64, 128)))
-                    model: nn.Module = GrandPrixFastStudent(channels=chs, spatial_grid=grid, dropout=0.0)
+                    blks = tuple(int(b) for b in payload.get("blocks", (1, 1, 1)))
+                    model: nn.Module = GrandPrixFastStudent(
+                        channels=chs, blocks=blks, spatial_grid=grid, dropout=0.0
+                    )
                 elif arch.startswith("convnext"):
                     model = GrandPrixConvNeXt(spatial_grid=grid, dropout=0.0)
                 else:
@@ -682,11 +687,12 @@ class Driver:
         # so the car meets the 25 ms target / 50 ms race limit on whatever hardware the runner provides.
         if len(self._tiers) > 1:
             dummy_240 = np.zeros((240, 320, 3), dtype=np.uint8)
+            tier_budget_ms = 8.0 if device.type == "cpu" else TARGET_LOAD_P95_MS
             chosen_idx = len(self._tiers) - 1
             for idx in range(len(self._tiers)):
                 self._apply_tier(idx)
                 p95_ms = self._benchmark_active_tier_ms(dummy_240, n_warmup=2, n_iters=10)
-                if p95_ms <= TARGET_LOAD_P95_MS:
+                if p95_ms <= tier_budget_ms:
                     chosen_idx = idx
                     break
             self._tier_idx = chosen_idx
@@ -911,6 +917,7 @@ class Driver:
 
         is_quali_attack = (
             self._speed_invariant
+            and self._device.type == "cuda"
             and phase == "qualifying"
             and grip_frac >= 0.98
             and not _has_opponent_ahead(opponents)
