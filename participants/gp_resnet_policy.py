@@ -39,6 +39,11 @@ INPUT_WIDTH = 192
 STEER_LIMIT = 0.4189
 STEER_SCALE = 0.4
 SPEED_SCALE = 8.0
+WHEELBASE_M = 0.3302
+DEFAULT_V3_SPEED_BOOST = 1.65
+DEFAULT_V3_STRAIGHT_BONUS = 3.5
+DEFAULT_V3_MAX_SPEED = 8.0
+DEFAULT_V3_A_LAT_MAX = 7.8
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -349,6 +354,7 @@ class Driver:
         self._straight_bonus_max: float = 0.0
         self._track_length_m: float = 400.0
         self._max_speed_cap: float = 7.4
+        self._a_lat_max: float = 0.0
         self._recent_base_speeds: deque[float] = deque(maxlen=4)
 
     def choose_starting_tyre(self, race_info: dict) -> str:
@@ -373,12 +379,20 @@ class Driver:
 
         if manifest_path is not None:
             meta = json.loads(manifest_path.read_text(encoding="utf-8"))
+            is_v3 = manifest_path.name == V3_MANIFEST_FILE or str(meta.get("format", "")).endswith("-v3")
             self._input_height = int(meta.get("input_height", INPUT_HEIGHT))
             self._input_width = int(meta.get("input_width", INPUT_WIDTH))
             self._use_flip_tta = bool(meta.get("use_flip_tta", False)) and device.type == "cuda"
-            self._speed_scale_boost = float(meta.get("speed_boost", 1.0))
-            self._straight_bonus_max = float(meta.get("straight_bonus_max", 1.25))
-            self._max_speed_cap = float(meta.get("max_speed_cap", 7.4))
+            if is_v3:
+                self._speed_scale_boost = max(float(meta.get("speed_boost", DEFAULT_V3_SPEED_BOOST)), DEFAULT_V3_SPEED_BOOST)
+                self._straight_bonus_max = max(float(meta.get("straight_bonus_max", DEFAULT_V3_STRAIGHT_BONUS)), DEFAULT_V3_STRAIGHT_BONUS)
+                self._max_speed_cap = max(float(meta.get("max_speed_cap", DEFAULT_V3_MAX_SPEED)), DEFAULT_V3_MAX_SPEED)
+                self._a_lat_max = float(meta.get("a_lat_max", DEFAULT_V3_A_LAT_MAX))
+            else:
+                self._speed_scale_boost = float(meta.get("speed_boost", 1.0))
+                self._straight_bonus_max = float(meta.get("straight_bonus_max", 1.25))
+                self._max_speed_cap = float(meta.get("max_speed_cap", 7.4))
+                self._a_lat_max = float(meta.get("a_lat_max", 0.0))
             entries = meta["members"]
             total_w = sum(float(e.get("weight", 1.0)) for e in entries)
             weights_root = Path(os.path.abspath(weights_dir))
@@ -562,19 +576,20 @@ class Driver:
                         speed_norm += w * float(out[0, 1].item())
 
         steering = float(np.clip(steer_norm * STEER_SCALE, -STEER_LIMIT, STEER_LIMIT))
-        base_speed = float(np.clip(speed_norm * SPEED_SCALE * self._speed_scale_boost, 0.8, self._max_speed_cap))
+        raw_base_speed = float(np.clip(speed_norm * SPEED_SCALE, 0.8, self._max_speed_cap))
+        base_speed = float(np.clip(raw_base_speed * self._speed_scale_boost, 0.8, self._max_speed_cap))
         target_speed = base_speed
 
-        # Curvature-gated straight-line speed boost: unlocks >5.4 m/s pace on verified open straights
+        # Curvature-gated straight-line speed boost: unlocks up to 8.0 m/s on verified open straights
         # while dropping cleanly back to base_speed before braking zones, corners, recovery, or traffic.
-        self._recent_base_speeds.append(base_speed)
-        recent_drop = max(self._recent_base_speeds) - base_speed
+        self._recent_base_speeds.append(raw_base_speed)
+        recent_drop = max(self._recent_base_speeds) - raw_base_speed
         opponents = getattr(observation, "opponents", ())
         if (
             self._straight_bonus_max > 0.0
             and aux_weight_sum > 0.0
             and abs(steering) < 0.045
-            and base_speed > 4.90
+            and raw_base_speed > 4.90
             and recent_drop < 0.08
             and not _has_opponent_ahead(opponents)
         ):
@@ -585,9 +600,22 @@ class Driver:
                 straight_conf = (
                     (1.0 - abs(steering) / 0.045)
                     * (1.0 - curv_abs / 0.028)
-                    * min(1.0, (base_speed - 4.90) / 0.35)
+                    * min(1.0, (raw_base_speed - 4.90) / 0.35)
                 )
                 target_speed = min(self._max_speed_cap, base_speed + self._straight_bonus_max * straight_conf)
+
+        # Physics lateral-grip ceiling: v_max = sqrt(a_lat_eff * L / tan(|steer|)),
+        # scaled dynamically by tyre/dirty-air grip_fraction to prevent hairpin understeer & excursions.
+        if self._a_lat_max > 0.0 and abs(steering) > 0.02:
+            grip_frac = 1.0
+            if situation is not None:
+                grip_val = getattr(situation, "grip_fraction", None)
+                if grip_val is not None and np.isfinite(grip_val):
+                    grip_frac = max(0.45, min(1.0, float(grip_val)))
+            v_lat_cap = float(
+                np.sqrt(self._a_lat_max * grip_frac * WHEELBASE_M / max(float(np.tan(abs(steering))), 1e-4))
+            )
+            target_speed = min(target_speed, max(1.0, v_lat_cap))
 
         # Grip-aware cornering speed scaling (handles worn tyres & dirty air in corners)
         if situation is not None:
