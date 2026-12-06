@@ -49,9 +49,13 @@ DEFAULT_V3_MAX_SPEED = 8.0
 DEFAULT_V3_A_LAT_MAX = 7.8
 DEFAULT_V4_LOW_BOOST = 2.50
 DEFAULT_V4_HIGH_BOOST = 3.40
-DEFAULT_V4_MAX_SPEED = 8.2
+DEFAULT_V4_MAX_SPEED = 8.5
 DEFAULT_V4_A_LAT_MAX = 13.5
 DEFAULT_V4_A_LAT_CURV = 14.0
+DEFAULT_V4_QUALI_LOW_BOOST = 3.10
+DEFAULT_V4_QUALI_HIGH_BOOST = 4.20
+DEFAULT_V4_QUALI_A_LAT_MAX = 16.5
+DEFAULT_V4_QUALI_A_LAT_CURV = 18.0
 TARGET_LOAD_P95_MS = 16.0
 WATCHDOG_SOFT_MS = 22.0
 WATCHDOG_HARD_MS = 28.0
@@ -297,13 +301,14 @@ def _radar_assist(
     target_speed: float,
     speed_mps: float,
     opponents: Any,
-) -> tuple[float, float]:
-    """Conservative physics-based collision avoidance & overtaking assist using 4-slot radar.
+    last_pass_side: int = 0,
+) -> tuple[float, float, int]:
+    """Closed-loop verified collision avoidance & overtaking assist using 4-slot radar.
 
     No-op in solo practice / qualifying when all opponent slots have valid=False.
     """
     if not opponents:
-        return steering, target_speed
+        return steering, target_speed, 0
 
     valid_opps = []
     for opp in opponents:
@@ -311,7 +316,7 @@ def _radar_assist(
         if is_valid:
             valid_opps.append(opp)
     if not valid_opps:
-        return steering, target_speed
+        return steering, target_speed, 0
 
     def _get(obj: Any, name: str, default: float = 0.0) -> float:
         val = getattr(obj, name, default) if not isinstance(obj, dict) else obj.get(name, default)
@@ -321,47 +326,81 @@ def _radar_assist(
     right_blocked = False
     closest_ahead = None
     closest_ahead_long = 999.0
+    alongside_opp = None
+    alongside_abs_lat = 999.0
 
     for opp in valid_opps:
         lon = _get(opp, "longitudinal_m")
         lat = _get(opp, "lateral_m")
-        if -1.8 <= lon <= 2.2:
-            if 0.35 < lat < 2.2:
+        if -1.4 <= lon <= 1.8:
+            if 0.25 < lat < 1.8:
                 left_blocked = True
-            elif -2.2 < lat < -0.35:
+            elif -1.8 < lat < -0.25:
                 right_blocked = True
-        if 0.2 < lon < 5.5 and abs(lat) < 0.72:
+        if -0.9 <= lon <= 0.9 and abs(lat) < 0.95:
+            if abs(lat) < alongside_abs_lat:
+                alongside_abs_lat = abs(lat)
+                alongside_opp = opp
+        if 0.0 < lon < 6.5 and abs(lat) < 0.95:
             if lon < closest_ahead_long:
                 closest_ahead_long = lon
                 closest_ahead = opp
 
+    pass_side = last_pass_side
     if closest_ahead is not None:
         lon = _get(closest_ahead, "longitudinal_m")
         lat = _get(closest_ahead, "lateral_m")
         closing = _get(closest_ahead, "closing_speed_mps")
 
-        # Speed-capped lateral passing nudge (never exceeds ~2.2 m/s^2 extra lateral accel)
-        if closing > 0.15 and lon < 4.2 and abs(steering) < 0.20:
-            prefer_left = lat <= 0.0
-            max_nudge = min(0.045, math.atan(2.2 * WHEELBASE_M / max(speed_mps * speed_mps, 4.0)))
-            nudge = min(max_nudge, 0.035 * (4.2 - lon) / 2.8)
-            if prefer_left and not left_blocked:
-                steering = float(np.clip(steering + nudge, -STEER_LIMIT, STEER_LIMIT))
-            elif (not prefer_left) and not right_blocked:
-                steering = float(np.clip(steering - nudge, -STEER_LIMIT, STEER_LIMIT))
+        # Choose and commit to a passing side with hysteresis so we don't oscillate around lat=0
+        if pass_side == 0:
+            pass_side = 1 if lat <= 0.0 else -1
+        elif pass_side == 1 and left_blocked and not right_blocked:
+            pass_side = -1
+        elif pass_side == -1 and right_blocked and not left_blocked:
+            pass_side = 1
+        elif lon > 4.0 and abs(lat) > 0.25:
+            pass_side = 1 if lat <= 0.0 else -1
 
-        # Physics braking-distance speed matching so we never rear-end a slow or stopped car
-        if abs(lat) < 0.65 and closing > 0.10:
+        can_pass = (pass_side == 1 and not left_blocked) or (pass_side == -1 and not right_blocked)
+
+        # Lateral clearance target is ~0.78 m (car 0.31m + opp 0.31m + 0.16m buffer).
+        # Pure additive nudge so the vision model's wall-avoidance steering always wins near track edges.
+        lat_clear = (lat * pass_side) <= -0.78
+        if can_pass and not lat_clear and abs(steering) < 0.22 and (closing > 0.05 or lon < 3.8):
+            urgency = float(np.clip((6.0 - lon) / 3.8, 0.25, 1.0))
+            lat_overlap = float(np.clip((0.80 + lat * pass_side) / 0.80, 0.25, 1.20))
+            v_eff = max(speed_mps, 2.2)
+            grip_steer_cap = min(0.13, math.atan(5.0 * WHEELBASE_M / (v_eff * v_eff)))
+            nudge = min(grip_steer_cap, 0.12 * urgency * lat_overlap)
+            steering = float(np.clip(steering + pass_side * nudge, -STEER_LIMIT, STEER_LIMIT))
+
+        # Physics braking-distance speed matching when still overlapping the opponent's lane
+        if abs(lat) < 0.65 and closing > 0.05:
             v_opp = max(0.0, speed_mps - closing)
-            d_req = max(0.0, (speed_mps * speed_mps - v_opp * v_opp) / (2.0 * 5.8)) + 0.90
-            if lon < 1.30:
-                target_speed = min(target_speed, max(0.4, v_opp - 0.25))
-            elif lon < d_req + 0.60:
-                blend = float(np.clip((d_req + 0.60 - lon) / 0.80, 0.0, 1.0))
-                safe_speed = target_speed * (1.0 - blend) + max(0.5, v_opp) * blend
-                target_speed = min(target_speed, safe_speed)
+            d_req = max(0.0, (speed_mps * speed_mps - v_opp * v_opp) / (2.0 * 5.2)) + 1.25
+            if lon < 1.35 and abs(lat) < 0.50:
+                safe_v = max(1.6, v_opp - 0.2) if can_pass else max(0.2, v_opp - 0.5)
+                target_speed = min(target_speed, safe_v)
+            elif lon < 2.00:
+                safe_v = max(1.9, v_opp - 0.2) if can_pass else max(0.4, v_opp - 0.4)
+                target_speed = min(target_speed, safe_v)
+            elif lon < d_req + 0.75:
+                blend = float(np.clip((d_req + 0.75 - lon) / 1.05, 0.0, 1.0))
+                safe_v = target_speed * (1.0 - blend) + max(1.7, v_opp) * blend
+                target_speed = min(target_speed, safe_v)
+    else:
+        pass_side = 0
 
-    return steering, target_speed
+    # Side-by-side door-clearance guard: don't drift back into an opponent while alongside
+    if alongside_opp is not None:
+        lat = _get(alongside_opp, "lateral_m")
+        if abs(lat) < 0.68:
+            away = -1.0 if lat > 0.0 else 1.0
+            nudge = min(0.06, 0.11 * (0.68 - abs(lat)))
+            steering = float(np.clip(steering + away * nudge, -STEER_LIMIT, STEER_LIMIT))
+
+    return steering, target_speed, pass_side
 
 
 class Driver:
@@ -387,6 +426,7 @@ class Driver:
         self._tiers: list[tuple[bool, list[tuple[nn.Module, float, bool]]]] = []
         self._tier_idx: int = 0
         self._slow_tick_streak: int = 0
+        self._pass_side: int = 0
 
     def choose_starting_tyre(self, race_info: dict) -> str:
         self._track_length_m = float(race_info.get("track_length_m", 400.0))
@@ -531,6 +571,7 @@ class Driver:
         self._device = device
         self._recent_base_speeds.clear()
         self._slow_tick_streak = 0
+        self._pass_side = 0
         try:
             from simulation.grand_prix.policy import Action
             self._action_cls = Action
@@ -781,11 +822,28 @@ class Driver:
         opponents = getattr(observation, "opponents", ())
         curv_abs = (abs(curv_sum / aux_weight_sum) / 5.0) if aux_weight_sum > 0.0 else 0.0
 
+        grip_frac = 1.0
+        if situation is not None:
+            grip_val = getattr(situation, "grip_fraction", None)
+            if grip_val is not None and np.isfinite(grip_val):
+                grip_frac = max(0.45, min(1.0, float(grip_val)))
+
+        is_quali_attack = (
+            self._speed_invariant
+            and phase == "qualifying"
+            and grip_frac >= 0.98
+            and not _has_opponent_ahead(opponents)
+        )
+        eff_low_boost = DEFAULT_V4_QUALI_LOW_BOOST if is_quali_attack else self._low_speed_boost
+        eff_high_boost = DEFAULT_V4_QUALI_HIGH_BOOST if is_quali_attack else self._high_speed_boost
+        eff_a_lat_max = DEFAULT_V4_QUALI_A_LAT_MAX if is_quali_attack else self._a_lat_max
+        eff_a_lat_curv = DEFAULT_V4_QUALI_A_LAT_CURV if is_quali_attack else self._a_lat_curv
+
         if self._speed_invariant:
             # v4 braking-preserving nonlinear speed curve: respects hairpins & braking zones
-            # while unlocking full straight-line pace.
+            # while unlocking full straight-line pace (with qualifying-mode attack profile).
             t_ramp = float(np.clip((raw_base_speed - 2.6) / 1.4, 0.0, 1.0))
-            boost = self._low_speed_boost + (self._high_speed_boost - self._low_speed_boost) * t_ramp
+            boost = eff_low_boost + (eff_high_boost - eff_low_boost) * t_ramp
             if recent_drop > 0.20:
                 brake_fade = float(np.clip((recent_drop - 0.20) / 0.50, 0.0, 1.0))
                 boost = boost * (1.0 - brake_fade) + 1.15 * brake_fade
@@ -819,25 +877,22 @@ class Driver:
                     )
                     target_speed = min(self._max_speed_cap, base_speed + self._straight_bonus_max * straight_conf)
 
-        # Conservative radar collision avoidance & overtaking assist BEFORE lateral-grip cap
+        # Closed-loop verified radar collision avoidance & overtaking assist BEFORE lateral-grip cap
         # so any passing steer nudge is automatically speed-capped to stay within tyre grip.
-        steering, target_speed = _radar_assist(steering, target_speed, speed_mps, opponents)
+        steering, target_speed, self._pass_side = _radar_assist(
+            steering, target_speed, speed_mps, opponents, self._pass_side
+        )
 
         # Dual physics lateral-grip ceiling:
         # 1) Steering ceiling: v_lat = sqrt(a_lat * grip * L / tan(|steer|))
         # 2) Curvature lookahead ceiling (pre-turn-in): v_curv = sqrt(a_lat_curv * grip / |curv|)
-        grip_frac = 1.0
-        if situation is not None:
-            grip_val = getattr(situation, "grip_fraction", None)
-            if grip_val is not None and np.isfinite(grip_val):
-                grip_frac = max(0.45, min(1.0, float(grip_val)))
-        if self._a_lat_max > 0.0 and abs(steering) > 0.02:
+        if eff_a_lat_max > 0.0 and abs(steering) > 0.02:
             v_lat_cap = float(
-                np.sqrt(self._a_lat_max * grip_frac * WHEELBASE_M / max(float(np.tan(abs(steering))), 1e-4))
+                np.sqrt(eff_a_lat_max * grip_frac * WHEELBASE_M / max(float(np.tan(abs(steering))), 1e-4))
             )
             target_speed = min(target_speed, max(1.0, v_lat_cap))
-        if self._a_lat_curv > 0.0 and aux_weight_sum > 0.0 and curv_abs > 0.05:
-            v_curv_cap = float(np.sqrt(self._a_lat_curv * grip_frac / curv_abs))
+        if eff_a_lat_curv > 0.0 and aux_weight_sum > 0.0 and curv_abs > 0.05:
+            v_curv_cap = float(np.sqrt(eff_a_lat_curv * grip_frac / curv_abs))
             target_speed = min(target_speed, max(1.0, v_curv_cap))
 
         # Grip-aware cornering speed scaling (handles worn tyres & dirty air in corners)

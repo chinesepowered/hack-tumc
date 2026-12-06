@@ -141,9 +141,55 @@ def recommend_pit_action(observation, *, track_length_m: float = 400.0) -> tuple
     track_deg = float(getattr(situation, "track_degradation", 1.0))
 
     last_window_lap = situation.lap >= max(2, situation.total_laps - 1)
-    near_cliff = wear >= spec["cliff_wear"] - 0.08
+    near_cliff = wear >= spec["cliff_wear"] - 0.10
     must_serve = not situation.mandatory_stop_served or not satisfied
-    should_pit = (must_serve and (near_cliff or last_window_lap)) or (wear >= spec["cliff_wear"] + 0.05 and remaining >= 2)
+
+    # Optimal 1-stop split for mandatory stop: pit once we reach the optimal stint split
+    # (typically lap 4-6 of a 10-lap race) rather than running 9 laps on degraded tyres
+    # and risking a late pit-window miss on lap 9.
+    optimal_split = False
+    if must_serve and situation.total_laps >= 4:
+        est_lap_wear = (wear / max(1, situation.lap)) if wear > 0.03 else _estimate_lap_wear(
+            compound, track_length_m, track_deg, situation.total_laps, DEFAULT_COMPOUND_SPECS
+        )
+        # Compare pitting now (fit best 2nd compound for `remaining` laps) vs pitting 1 lap later.
+        next_now = choose_pit_compound(
+            current_compound=compound,
+            compounds_used=used,
+            remaining_laps=remaining,
+            track_degradation=track_deg,
+            total_laps=situation.total_laps,
+            track_length_m=track_length_m,
+            two_compound_satisfied=satisfied,
+        )
+        score_now = _stint_score(
+            next_now, remaining, track_length_m, track_deg, situation.total_laps, DEFAULT_COMPOUND_SPECS
+        )
+        if remaining >= 2:
+            # One more lap on current tyres at current wear + fresh 2nd compound for remaining - 1 laps
+            mid_w = min(1.0, wear + 0.5 * est_lap_wear)
+            end_w = min(1.0, wear + est_lap_wear)
+            extra_lap_grip = 0.5 * (_grip_at_wear(spec, mid_w) + _grip_at_wear(spec, end_w))
+            if end_w > spec["cliff_wear"]:
+                extra_lap_grip -= 0.08 * (end_w - spec["cliff_wear"])
+            next_later = choose_pit_compound(
+                current_compound=compound,
+                compounds_used=used,
+                remaining_laps=remaining - 1,
+                track_degradation=track_deg,
+                total_laps=situation.total_laps,
+                track_length_m=track_length_m,
+                two_compound_satisfied=satisfied,
+            )
+            score_later = extra_lap_grip + _stint_score(
+                next_later, remaining - 1, track_length_m, track_deg, situation.total_laps, DEFAULT_COMPOUND_SPECS
+            )
+            optimal_split = score_now >= score_later
+
+    should_pit = (
+        (must_serve and (near_cliff or optimal_split or last_window_lap))
+        or (wear >= spec["cliff_wear"] + 0.05 and remaining >= 2)
+    )
     if not should_pit:
         return False, None
 
