@@ -14,6 +14,7 @@ import gc
 import json
 import os
 from pathlib import Path
+import time
 from typing import Any
 
 import numpy as np
@@ -50,6 +51,9 @@ DEFAULT_V4_HIGH_BOOST = 2.35
 DEFAULT_V4_MAX_SPEED = 8.2
 DEFAULT_V4_A_LAT_MAX = 8.8
 DEFAULT_V4_A_LAT_CURV = 8.8
+TARGET_LOAD_P95_MS = 16.0
+WATCHDOG_SOFT_MS = 22.0
+WATCHDOG_HARD_MS = 28.0
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -371,6 +375,9 @@ class Driver:
         self._speed_invariant: bool = False
         self._recent_base_speeds: deque[float] = deque(maxlen=4)
         self._action_cls: Any = None
+        self._tiers: list[tuple[bool, list[tuple[nn.Module, float, bool]]]] = []
+        self._tier_idx: int = 0
+        self._slow_tick_streak: int = 0
 
     def choose_starting_tyre(self, race_info: dict) -> str:
         self._track_length_m = float(race_info.get("track_length_m", 400.0))
@@ -509,37 +516,182 @@ class Driver:
                 models.append((model, w, has_aux))
 
         self._device = device
-        self._models = models
         self._recent_base_speeds.clear()
+        self._slow_tick_streak = 0
         try:
             from simulation.grand_prix.policy import Action
             self._action_cls = Action
         except Exception:
             self._action_cls = None
 
-        # Full end-to-end warmup during load() (both 240x320 Godot & 120x160 sim shapes + flip TTA + fp32/TF32)
-        # so tick 0 has zero cold-start CUDA kernel / allocator latency spike.
+        self._tiers = self._build_latency_tiers(models, allow_flip_tta=self._use_flip_tta)
+        self._tier_idx = 0
+        self._apply_tier(0)
+
+        # Warm up ALL loaded models on BOTH B=2 (if flip TTA) and B=1 across both 240x320 Godot &
+        # 120x160 sim shapes so tick 0 and any mid-race tier step-down never trigger a cold kernel compile.
         with torch.inference_mode():
             for shape in ((240, 320, 3), (120, 160, 3)):
                 dummy_raw = np.zeros(shape, dtype=np.uint8)
-                for _ in range(5):
-                    w_img = preprocess_frame_numpy(
-                        dummy_raw, target_height=self._input_height, target_width=self._input_width, device=device
-                    )
-                    w_sc = torch.zeros((1, NUM_SCALAR_FEATURES), dtype=torch.float32, device=device)
-                    if self._use_flip_tta:
-                        w_img_in = torch.cat((w_img, w_img.flip(-1)), dim=0)
-                        w_sc_in = w_sc.expand(2, -1)
-                    else:
-                        w_img_in = w_img
-                        w_sc_in = w_sc
-                    for m, _, has_aux in self._models:
-                        _ = m(w_img_in, w_sc_in, return_aux=has_aux)
+                for batch_tta in ((True, False) if self._use_flip_tta else (False,)):
+                    for _ in range(3):
+                        w_img = preprocess_frame_numpy(
+                            dummy_raw, target_height=self._input_height, target_width=self._input_width, device=device
+                        )
+                        w_sc = torch.zeros((1, NUM_SCALAR_FEATURES), dtype=torch.float32, device=device)
+                        if batch_tta:
+                            w_img_in = torch.cat((w_img, w_img.flip(-1)), dim=0)
+                            w_sc_in = w_sc.expand(2, -1)
+                        else:
+                            w_img_in = w_img
+                            w_sc_in = w_sc
+                        for m, _, has_aux in models:
+                            _ = m(w_img_in, w_sc_in, return_aux=has_aux)
             if device.type == "cuda":
                 torch.cuda.synchronize()
+
+        # Self-time each tier on 240x320 frames and pick the strongest tier within TARGET_LOAD_P95_MS
+        # so the car meets the 25 ms target / 50 ms race limit on whatever hardware the runner provides.
+        if len(self._tiers) > 1:
+            dummy_240 = np.zeros((240, 320, 3), dtype=np.uint8)
+            chosen_idx = len(self._tiers) - 1
+            for idx in range(len(self._tiers)):
+                self._apply_tier(idx)
+                p95_ms = self._benchmark_active_tier_ms(dummy_240, n_warmup=2, n_iters=10)
+                if p95_ms <= TARGET_LOAD_P95_MS:
+                    chosen_idx = idx
+                    break
+            self._tier_idx = chosen_idx
+            self._apply_tier(chosen_idx)
+
+        # Final warmup passes on the selected tier before entering the race loop.
+        with torch.inference_mode():
+            for shape in ((240, 320, 3), (120, 160, 3)):
+                dummy_raw = np.zeros(shape, dtype=np.uint8)
+                for _ in range(3):
+                    self._forward_tier(dummy_raw, 0.0, 0.0, 0.0, 0.0)
+            if device.type == "cuda":
+                torch.cuda.synchronize()
+
         # Run one full GC pass now and disable cyclic GC during the race loop to prevent stop-the-world spikes.
         gc.collect()
         gc.disable()
+
+    @staticmethod
+    def _renorm_models(
+        subset: list[tuple[nn.Module, float, bool]],
+    ) -> list[tuple[nn.Module, float, bool]]:
+        w_sum = sum(w for _, w, _ in subset) or 1.0
+        return [(m, w / w_sum, aux) for m, w, aux in subset]
+
+    def _build_latency_tiers(
+        self,
+        models: list[tuple[nn.Module, float, bool]],
+        allow_flip_tta: bool,
+    ) -> list[tuple[bool, list[tuple[nn.Module, float, bool]]]]:
+        convnexts = [entry for entry in models if isinstance(entry[0], GrandPrixConvNeXt)]
+        resnets = [entry for entry in models if not isinstance(entry[0], GrandPrixConvNeXt)]
+
+        candidates: list[tuple[bool, list[tuple[nn.Module, float, bool]]]] = []
+        if allow_flip_tta:
+            candidates.append((True, self._renorm_models(models)))
+        candidates.append((False, self._renorm_models(models)))
+        if convnexts and resnets and len(models) > 2:
+            candidates.append((False, self._renorm_models([convnexts[0], resnets[0]])))
+        if len(resnets) >= 2 and len(resnets) < len(models):
+            candidates.append((False, self._renorm_models(resnets[:2])))
+        if resnets and len(models) > 1:
+            candidates.append((False, self._renorm_models([resnets[0]])))
+        elif len(models) > 1:
+            candidates.append((False, self._renorm_models([models[0]])))
+
+        # Deduplicate identical (use_tta, model_id_tuple) tiers while preserving order
+        tiers: list[tuple[bool, list[tuple[nn.Module, float, bool]]]] = []
+        seen: set[tuple[bool, tuple[int, ...]]] = set()
+        for tta, sub in candidates:
+            key = (tta, tuple(id(m) for m, _, _ in sub))
+            if key not in seen:
+                seen.add(key)
+                tiers.append((tta, sub))
+        return tiers
+
+    def _apply_tier(self, idx: int) -> None:
+        tta, sub = self._tiers[idx]
+        self._use_flip_tta = tta
+        self._models = sub
+
+    def _forward_tier(
+        self,
+        frame: np.ndarray,
+        speed_feat: float,
+        wear_val: float,
+        has_wear: float,
+        is_race: float,
+    ) -> tuple[float, float, float, float, float]:
+        img = preprocess_frame_numpy(
+            frame,
+            target_height=self._input_height,
+            target_width=self._input_width,
+            device=self._device,
+        )
+        scalars = torch.tensor(
+            [[speed_feat, wear_val, has_wear, is_race]],
+            dtype=torch.float32,
+            device=self._device,
+        )
+        if self._use_flip_tta:
+            img_in = torch.cat((img, img.flip(-1)), dim=0)
+            sc_in = scalars.expand(2, -1)
+        else:
+            img_in = img
+            sc_in = scalars
+
+        # Accumulate on device and perform ONE single GPU->CPU sync (.tolist()) per tick
+        acc = torch.zeros(4, dtype=torch.float32, device=self._device)
+        aux_weight_sum = 0.0
+        for m, w, has_aux in self._models:
+            if has_aux:
+                out, aux = m(img_in, sc_in, return_aux=True)
+                if self._use_flip_tta:
+                    acc[0] += (0.5 * w) * (out[0, 0] - out[1, 0])
+                    acc[1] += (0.5 * w) * (out[0, 1] + out[1, 1])
+                    acc[2] += (0.5 * w) * (aux[0, 0] - aux[1, 0])
+                    acc[3] += (0.5 * w) * (aux[0, 1] + aux[1, 1])
+                else:
+                    acc[0] += w * out[0, 0]
+                    acc[1] += w * out[0, 1]
+                    acc[2] += w * aux[0, 0]
+                    acc[3] += w * aux[0, 1]
+                aux_weight_sum += w
+            else:
+                out = m(img_in, sc_in, return_aux=False)
+                if self._use_flip_tta:
+                    acc[0] += (0.5 * w) * (out[0, 0] - out[1, 0])
+                    acc[1] += (0.5 * w) * (out[0, 1] + out[1, 1])
+                else:
+                    acc[0] += w * out[0, 0]
+                    acc[1] += w * out[0, 1]
+        steer_norm, speed_norm, curv_sum, rec_logit_sum = acc.tolist()
+        return steer_norm, speed_norm, curv_sum, rec_logit_sum, aux_weight_sum
+
+    def _benchmark_active_tier_ms(
+        self,
+        dummy_frame: np.ndarray,
+        n_warmup: int = 2,
+        n_iters: int = 10,
+    ) -> float:
+        with torch.inference_mode():
+            for _ in range(n_warmup):
+                self._forward_tier(dummy_frame, 0.0, 0.0, 0.0, 0.0)
+            if self._device.type == "cuda":
+                torch.cuda.synchronize()
+            times_ms: list[float] = []
+            for _ in range(n_iters):
+                t0 = time.perf_counter()
+                self._forward_tier(dummy_frame, 0.0, 0.0, 0.0, 0.0)
+                times_ms.append((time.perf_counter() - t0) * 1000.0)
+        times_ms.sort()
+        return times_ms[max(0, int(0.9 * len(times_ms)) - 1)]
 
     def _decide_pit(self, observation: Any) -> tuple[bool, str | None]:
         situation = getattr(observation, "situation", None)
@@ -573,6 +725,7 @@ class Driver:
         return False, None
 
     def drive(self, observation: Any):
+        t0 = time.perf_counter()
         Action = self._action_cls
         if Action is None:
             from simulation.grand_prix.policy import Action
@@ -596,53 +749,11 @@ class Driver:
         has_wear = 1.0 if (is_race > 0.5 and wear is not None and np.isfinite(wear)) else 0.0
         wear_val = float(wear) if has_wear > 0.5 else 0.0
 
+        speed_feat = 0.0 if self._speed_invariant else (speed_mps / SPEED_SCALE)
         with torch.inference_mode():
-            img = preprocess_frame_numpy(
-                observation.frame,
-                target_height=self._input_height,
-                target_width=self._input_width,
-                device=self._device,
+            steer_norm, speed_norm, curv_sum, rec_logit_sum, aux_weight_sum = self._forward_tier(
+                observation.frame, speed_feat, wear_val, has_wear, is_race
             )
-            speed_feat = 0.0 if self._speed_invariant else (speed_mps / SPEED_SCALE)
-            scalars = torch.tensor(
-                [[speed_feat, wear_val, has_wear, is_race]],
-                dtype=torch.float32,
-                device=self._device,
-            )
-
-            if self._use_flip_tta:
-                img_in = torch.cat((img, img.flip(-1)), dim=0)
-                sc_in = scalars.expand(2, -1)
-            else:
-                img_in = img
-                sc_in = scalars
-
-            # Accumulate on device and perform ONE single GPU->CPU sync (.tolist()) per tick
-            acc = torch.zeros(4, dtype=torch.float32, device=self._device)
-            aux_weight_sum = 0.0
-            for m, w, has_aux in self._models:
-                if has_aux:
-                    out, aux = m(img_in, sc_in, return_aux=True)
-                    if self._use_flip_tta:
-                        acc[0] += (0.5 * w) * (out[0, 0] - out[1, 0])
-                        acc[1] += (0.5 * w) * (out[0, 1] + out[1, 1])
-                        acc[2] += (0.5 * w) * (aux[0, 0] - aux[1, 0])
-                        acc[3] += (0.5 * w) * (aux[0, 1] + aux[1, 1])
-                    else:
-                        acc[0] += w * out[0, 0]
-                        acc[1] += w * out[0, 1]
-                        acc[2] += w * aux[0, 0]
-                        acc[3] += w * aux[0, 1]
-                    aux_weight_sum += w
-                else:
-                    out = m(img_in, sc_in, return_aux=False)
-                    if self._use_flip_tta:
-                        acc[0] += (0.5 * w) * (out[0, 0] - out[1, 0])
-                        acc[1] += (0.5 * w) * (out[0, 1] + out[1, 1])
-                    else:
-                        acc[0] += w * out[0, 0]
-                        acc[1] += w * out[0, 1]
-            steer_norm, speed_norm, curv_sum, rec_logit_sum = acc.tolist()
 
         steering = float(np.clip(steer_norm * STEER_SCALE, -STEER_LIMIT, STEER_LIMIT))
         raw_base_speed = float(np.clip(speed_norm * SPEED_SCALE, 0.8, self._max_speed_cap))
@@ -718,9 +829,26 @@ class Driver:
         steering, target_speed = _radar_assist(steering, target_speed, speed_mps, opponents)
 
         pit_request, pit_compound = self._decide_pit(observation)
-        return Action(
+        action = Action(
             steering_rad=float(np.clip(steering, -STEER_LIMIT, STEER_LIMIT)),
             target_speed_mps=float(max(0.0, target_speed)),
             pit_request=pit_request,
             pit_compound=pit_compound,
         )
+        # Online latency watchdog: if contended hardware causes slow ticks mid-race,
+        # step down one pre-warmed tier immediately so we never breach the 50 ms limit.
+        if self._tier_idx + 1 < len(self._tiers):
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if elapsed_ms >= WATCHDOG_HARD_MS:
+                self._tier_idx += 1
+                self._apply_tier(self._tier_idx)
+                self._slow_tick_streak = 0
+            elif elapsed_ms >= WATCHDOG_SOFT_MS:
+                self._slow_tick_streak += 1
+                if self._slow_tick_streak >= 2:
+                    self._tier_idx += 1
+                    self._apply_tier(self._tier_idx)
+                    self._slow_tick_streak = 0
+            else:
+                self._slow_tick_streak = 0
+        return action
