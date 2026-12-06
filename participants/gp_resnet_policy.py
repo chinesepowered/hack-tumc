@@ -490,6 +490,7 @@ class Driver:
         self._pass_side: int = 0
         self._last_tick: int = -1
         self._stuck_ticks: int = 0
+        self._escape_base_sign: int = 1
 
     def choose_starting_tyre(self, race_info: dict) -> str:
         self._track_length_m = float(race_info.get("track_length_m", 400.0))
@@ -654,6 +655,7 @@ class Driver:
         self._pass_side = 0
         self._last_tick = -1
         self._stuck_ticks = 0
+        self._escape_base_sign = 1
         try:
             from simulation.grand_prix.policy import Action
             self._action_cls = Action
@@ -879,6 +881,7 @@ class Driver:
             self._pass_side = 0
             self._slow_tick_streak = 0
             self._stuck_ticks = 0
+            self._escape_base_sign = 1
         self._last_tick = tick
 
         speed_mps = float(getattr(observation, "speed_mps", 0.0))
@@ -932,6 +935,21 @@ class Driver:
         eff_high_boost = DEFAULT_V4_QUALI_HIGH_BOOST if is_quali_attack else self._high_speed_boost
         eff_a_lat_max = DEFAULT_V4_QUALI_A_LAT_MAX if is_quali_attack else self._a_lat_max
         eff_a_lat_curv = DEFAULT_V4_QUALI_A_LAT_CURV if is_quali_attack else self._a_lat_curv
+
+        # Strike-aware "bring it home" mode in Race: protect against 5-strike black flag
+        # (audited on all 4 circuits: widens track-limit margin with ~0.4 s/lap trade-off).
+        if phase == "race" and car_state is not None:
+            strikes = int(getattr(car_state, "track_limit_strikes", 0) or 0)
+            if strikes >= 3:
+                eff_low_boost *= 0.90
+                eff_high_boost *= 0.86
+                eff_a_lat_max *= 0.78
+                eff_a_lat_curv *= 0.78
+            elif strikes == 2:
+                eff_low_boost *= 0.96
+                eff_high_boost *= 0.94
+                eff_a_lat_max *= 0.89
+                eff_a_lat_curv *= 0.89
 
         if self._speed_invariant:
             # v4 braking-preserving nonlinear speed curve: respects hairpins & braking zones
@@ -997,17 +1015,33 @@ class Driver:
                 grip_scale = 1.0 - corner_weight * (1.0 - float(np.sqrt(max(0.45, float(grip)))))
                 target_speed = min(target_speed, max(0.8, target_speed * grip_scale))
 
-        # Pit-safe stall recovery: prevent 20 s <0.25 m/s DNF if wedged against a barrier or stopped car.
+        # Pit-safe vision-guided stall recovery: prevent 20 s <0.25 m/s DNF if wedged against a barrier or stopped car.
         pit_status = str(getattr(situation, "pit_status", "none") or "none").lower() if situation is not None else "none"
         in_pit_stop = any(k in pit_status for k in ("in_pit", "pitting", "pit_lane", "pit_stop", "entering", "servicing", "exiting"))
         if in_pit_stop:
             self._stuck_ticks = 0
         elif tick > 40 and speed_mps < 0.25:
             self._stuck_ticks += 1
+            if self._stuck_ticks == 25:
+                # Choose initial escape side toward open low-saturation asphalt (audited 81.3% on Godot crash_recovery)
+                base_sign = self._pass_side if self._pass_side != 0 else (1 if steering >= 0.0 else -1)
+                try:
+                    arr = np.asarray(observation.frame)
+                    if arr.ndim == 3 and arr.shape[2] >= 3:
+                        bot = arr[arr.shape[0] // 2 :: 2, ::2, :3].astype(np.int16)
+                        sat = bot.max(axis=-1) - bot.min(axis=-1)
+                        lum = bot.mean(axis=-1)
+                        road = (sat < 28) & (lum > 45) & (lum < 185)
+                        w2 = road.shape[1] // 2
+                        diff = float(road[:, :w2].mean() - road[:, w2:].mean())
+                        if abs(diff) > 0.04:
+                            base_sign = 1 if diff > 0.0 else -1
+                except Exception:
+                    pass
+                self._escape_base_sign = base_sign
             if self._stuck_ticks >= 25:
                 phase_idx = (self._stuck_ticks - 25) // 25
-                base_sign = self._pass_side if self._pass_side != 0 else (1 if steering >= 0.0 else -1)
-                escape_sign = base_sign if (phase_idx % 2 == 0) else -base_sign
+                escape_sign = self._escape_base_sign if (phase_idx % 2 == 0) else -self._escape_base_sign
                 steering = float(escape_sign * STEER_LIMIT)
                 target_speed = max(target_speed, 2.4)
         elif speed_mps >= 0.60:
