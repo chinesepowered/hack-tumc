@@ -999,7 +999,8 @@ class Driver:
 
         # Pit-safe stall recovery: prevent 20 s <0.25 m/s DNF if wedged against a barrier or stopped car.
         pit_status = str(getattr(situation, "pit_status", "none") or "none").lower() if situation is not None else "none"
-        if pit_status not in ("none", ""):
+        in_pit_stop = any(k in pit_status for k in ("in_pit", "pitting", "pit_lane", "pit_stop", "entering", "servicing", "exiting"))
+        if in_pit_stop:
             self._stuck_ticks = 0
         elif tick > 40 and speed_mps < 0.25:
             self._stuck_ticks += 1
