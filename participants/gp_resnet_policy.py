@@ -1,7 +1,8 @@
-"""Pure-PyTorch ResNet-18/34 (stages 1-3) Grand Prix driving policy (v1 & v2).
+"""Pure-PyTorch Heterogeneous Grand Prix driving policy (v1, v2, and v3).
 
-Zero external hub or torchvision dependencies at inference time.
-Runs on CUDA (H100) when available with automatic CPU fallback.
+Supports ResNet-18/34-L3 and ConvNeXt-Tiny-L3 backbones with zero external hub
+or torchvision dependencies at inference time.
+Runs on CUDA (H100) with batched horizontal-flip TTA (B=2) and automatic CPU fallback.
 Includes curvature-gated straight-line pace boost, grip-aware cornering scaling,
 physics-based 4-slot opponent radar assist, and mandatory 2-compound pit strategy.
 """
@@ -25,10 +26,10 @@ from .tyre_strategy import (
     recommend_pit_action,
 )
 
+V3_MANIFEST_FILE = "gp_v3_manifest.json"
 V2_MANIFEST_FILE = "gp_v2_manifest.json"
 CHECKPOINT_FILE = "gp_resnet_v1.pt"
 CHECKPOINT_FORMAT = "gp-resnet18-l3-v1"
-V2_CHECKPOINT_FORMAT = "gp-resnet-l3-v2"
 
 # Horizon crop on 240x320 Godot frames: drop top 80px of pure sky -> 160x320 ROI
 CROP_TOP_FRAC = 80 / 240  # 1/3 from top
@@ -65,8 +66,7 @@ class BasicBlock(nn.Module):
         out = self.bn2(self.conv2(out))
         if self.downsample is not None:
             identity = self.downsample(x)
-        out = self.relu(out + identity)
-        return out
+        return self.relu(out + identity)
 
 
 def _make_layer(inplanes: int, planes: int, blocks: int, stride: int = 1) -> nn.Sequential:
@@ -83,11 +83,7 @@ def _make_layer(inplanes: int, planes: int, blocks: int, stride: int = 1) -> nn.
 
 
 class GrandPrixResNet(nn.Module):
-    """Truncated ResNet-18/34 (through layer3, 256 ch) with spatial bottleneck + scalar context.
-
-    Layer names (conv1, bn1, layer1, layer2, layer3) match torchvision.models.resnet18/resnet34
-    so ImageNet-1K pretrained weights can be loaded directly during training.
-    """
+    """Truncated ResNet-18/34 (through layer3, 256 ch) with spatial bottleneck + scalar context."""
 
     def __init__(
         self,
@@ -121,16 +117,13 @@ class GrandPrixResNet(nn.Module):
             nn.Dropout(dropout),
             nn.Linear(256, 64),
             nn.SiLU(inplace=True),
-            nn.Linear(64, 2),  # [steer_norm, speed_norm]
+            nn.Linear(64, 2),
         )
-
-        # Auxiliary head: [curvature_per_m * 5, is_recovery_logit, has_traffic_logit]
         self.aux_head = nn.Sequential(
             nn.Linear(feat_dim, 64),
             nn.SiLU(inplace=True),
             nn.Linear(64, 3),
         )
-
         self.register_buffer(
             "mean", torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1), persistent=False
         )
@@ -138,20 +131,107 @@ class GrandPrixResNet(nn.Module):
             "std", torch.tensor(IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1), persistent=False
         )
 
-    def forward_features(self, x: torch.Tensor, scalars: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, scalars: torch.Tensor, return_aux: bool = False):
         x = (x - self.mean) / self.std
         x = self.maxpool(self.relu(self.bn1(self.conv1(x))))
-        x = self.layer1(x)
-        x = self.layer2(x)
-        x = self.layer3(x)
+        x = self.layer3(self.layer2(self.layer1(x)))
         spatial = self.spatial_proj(x)
         if spatial.shape[-2:] != self.spatial_grid:
             spatial = F.adaptive_avg_pool2d(spatial, self.spatial_grid)
-        gap = x.mean(dim=(2, 3))
-        return torch.cat((spatial.flatten(1), gap, scalars), dim=1)
+        feat = torch.cat((spatial.flatten(1), x.mean(dim=(2, 3)), scalars), dim=1)
+        action = self.head(feat)
+        if return_aux:
+            return action, self.aux_head(feat)
+        return action
+
+
+class LayerNorm2d(nn.LayerNorm):
+    """Channel-first LayerNorm matching torchvision ConvNeXt."""
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.permute(0, 2, 3, 1)
+        x = F.layer_norm(x, self.normalized_shape, self.weight, self.bias, self.eps)
+        return x.permute(0, 3, 1, 2)
+
+
+class CNBlock(nn.Module):
+    """Pure-PyTorch ConvNeXt block matching torchvision.models.convnext_tiny state_dict keys."""
+
+    def __init__(self, dim: int) -> None:
+        super().__init__()
+        self.block = nn.ModuleList(
+            [
+                nn.Conv2d(dim, dim, kernel_size=7, padding=3, groups=dim),
+                nn.Identity(),
+                nn.LayerNorm(dim, eps=1e-6),
+                nn.Linear(dim, 4 * dim),
+                nn.GELU(),
+                nn.Linear(4 * dim, dim),
+            ]
+        )
+        self.layer_scale = nn.Parameter(torch.ones(dim, 1, 1) * 1e-6)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.block[0](x)
+        h = h.permute(0, 2, 3, 1)
+        h = self.block[5](self.block[4](self.block[3](self.block[2](h))))
+        h = h.permute(0, 3, 1, 2)
+        return x + self.layer_scale * h
+
+
+class GrandPrixConvNeXt(nn.Module):
+    """Pure-PyTorch ConvNeXt-Tiny through stage 2 (384 ch, stride 16 -> 6x12 on 96x192).
+
+    Uses LayerNorm (zero BatchNorm domain shift on unseen circuits) and 7x7 depthwise
+    convolutions for wide track-edge receptive fields.
+    """
+
+    def __init__(self, spatial_grid: tuple[int, int] = (6, 12), dropout: float = 0.15) -> None:
+        super().__init__()
+        self.spatial_grid = tuple(spatial_grid)
+        self.features = nn.Sequential(
+            nn.Sequential(nn.Conv2d(3, 96, kernel_size=4, stride=4), LayerNorm2d(96, eps=1e-6)),
+            nn.Sequential(*[CNBlock(96) for _ in range(3)]),
+            nn.Sequential(LayerNorm2d(96, eps=1e-6), nn.Conv2d(96, 192, kernel_size=2, stride=2)),
+            nn.Sequential(*[CNBlock(192) for _ in range(3)]),
+            nn.Sequential(LayerNorm2d(192, eps=1e-6), nn.Conv2d(192, 384, kernel_size=2, stride=2)),
+            nn.Sequential(*[CNBlock(384) for _ in range(9)]),
+        )
+        self.spatial_proj = nn.Sequential(
+            nn.Conv2d(384, 32, kernel_size=1, bias=False),
+            LayerNorm2d(32, eps=1e-6),
+            nn.GELU(),
+        )
+        gh, gw = self.spatial_grid
+        feat_dim = 32 * gh * gw + 384 + NUM_SCALAR_FEATURES
+        self.head = nn.Sequential(
+            nn.Linear(feat_dim, 256),
+            nn.LayerNorm(256),
+            nn.SiLU(inplace=True),
+            nn.Dropout(dropout),
+            nn.Linear(256, 64),
+            nn.SiLU(inplace=True),
+            nn.Linear(64, 2),
+        )
+        self.aux_head = nn.Sequential(
+            nn.Linear(feat_dim, 64),
+            nn.SiLU(inplace=True),
+            nn.Linear(64, 3),
+        )
+        self.register_buffer(
+            "mean", torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1), persistent=False
+        )
+        self.register_buffer(
+            "std", torch.tensor(IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1), persistent=False
+        )
 
     def forward(self, x: torch.Tensor, scalars: torch.Tensor, return_aux: bool = False):
-        feat = self.forward_features(x, scalars)
+        x = (x - self.mean) / self.std
+        x = self.features(x)
+        spatial = self.spatial_proj(x)
+        if spatial.shape[-2:] != self.spatial_grid:
+            spatial = F.adaptive_avg_pool2d(spatial, self.spatial_grid)
+        feat = torch.cat((spatial.flatten(1), x.mean(dim=(2, 3)), scalars), dim=1)
         action = self.head(feat)
         if return_aux:
             return action, self.aux_head(feat)
@@ -260,10 +340,11 @@ class Driver:
     """Official Cognition Grand Prix policy entry point (driver:Drive)."""
 
     def __init__(self) -> None:
-        self._models: list[tuple[GrandPrixResNet, float, bool]] = []  # (model, weight, has_aux)
+        self._models: list[tuple[nn.Module, float, bool]] = []  # (model, weight, has_aux)
         self._device: torch.device = torch.device("cpu")
         self._input_height: int = INPUT_HEIGHT
         self._input_width: int = INPUT_WIDTH
+        self._use_flip_tta: bool = False
         self._speed_scale_boost: float = 1.0
         self._straight_bonus_max: float = 0.0
         self._track_length_m: float = 400.0
@@ -276,16 +357,25 @@ class Driver:
 
     def load(self, weights_dir: Path | None) -> None:
         if weights_dir is None:
-            raise ValueError(f"Supply a weights directory containing {V2_MANIFEST_FILE} or {CHECKPOINT_FILE}")
+            raise ValueError(
+                f"Supply a weights directory containing {V3_MANIFEST_FILE}, {V2_MANIFEST_FILE}, or {CHECKPOINT_FILE}"
+            )
         weights_dir = Path(weights_dir)
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        models: list[tuple[GrandPrixResNet, float, bool]] = []
+        models: list[tuple[nn.Module, float, bool]] = []
 
-        manifest_path = weights_dir / V2_MANIFEST_FILE
-        if manifest_path.is_file():
+        manifest_path = None
+        for candidate in (V3_MANIFEST_FILE, V2_MANIFEST_FILE):
+            cand_path = weights_dir / candidate
+            if cand_path.is_file():
+                manifest_path = cand_path
+                break
+
+        if manifest_path is not None:
             meta = json.loads(manifest_path.read_text(encoding="utf-8"))
-            self._input_height = int(meta.get("input_height", 120))
-            self._input_width = int(meta.get("input_width", 240))
+            self._input_height = int(meta.get("input_height", INPUT_HEIGHT))
+            self._input_width = int(meta.get("input_width", INPUT_WIDTH))
+            self._use_flip_tta = bool(meta.get("use_flip_tta", False)) and device.type == "cuda"
             self._speed_scale_boost = float(meta.get("speed_boost", 1.0))
             self._straight_bonus_max = float(meta.get("straight_bonus_max", 1.25))
             self._max_speed_cap = float(meta.get("max_speed_cap", 7.4))
@@ -293,23 +383,42 @@ class Driver:
             total_w = sum(float(e.get("weight", 1.0)) for e in entries)
             weights_root = Path(os.path.abspath(weights_dir))
             for entry in entries:
-                member_rel = str(entry["file"])
-                member_path = Path(member_rel)
-                if member_path.is_absolute() or ".." in member_path.parts:
-                    raise ValueError(f"Ensemble member path escapes weights_dir: {member_rel}")
-                ckpt_path = Path(os.path.abspath(weights_root / member_path))
-                if not ckpt_path.is_relative_to(weights_root):
-                    raise ValueError(f"Ensemble member path escapes weights_dir: {member_rel}")
-                if not ckpt_path.is_file():
-                    raise FileNotFoundError(f"Missing ensemble member {ckpt_path}")
-                payload = torch.load(ckpt_path, map_location=torch.device("cpu"), weights_only=True)
-                blocks = tuple(int(b) for b in payload.get("blocks", (2, 2, 2)))
-                grid = tuple(int(g) for g in payload.get("spatial_grid", (7, 14)))
-                raw_state = payload["state_dict"]
+                raw_files = entry.get("files") or [entry["file"]]
+                if not isinstance(raw_files, list) or not raw_files:
+                    raise ValueError("Ensemble member entry must define 'file' or non-empty 'files'")
+                payload: dict[str, Any] | None = None
+                raw_state: dict[str, torch.Tensor] = {}
+                for raw_file in raw_files:
+                    member_rel = str(raw_file)
+                    member_path = Path(member_rel)
+                    if member_path.is_absolute() or ".." in member_path.parts:
+                        raise ValueError(f"Ensemble member path escapes weights_dir: {member_rel}")
+                    ckpt_path = Path(os.path.abspath(weights_root / member_path))
+                    if not ckpt_path.is_relative_to(weights_root):
+                        raise ValueError(f"Ensemble member path escapes weights_dir: {member_rel}")
+                    if not ckpt_path.is_file():
+                        raise FileNotFoundError(f"Missing ensemble member {ckpt_path}")
+                    part = torch.load(ckpt_path, map_location=torch.device("cpu"), weights_only=True)
+                    if payload is None:
+                        payload = part
+                    raw_state.update(part["state_dict"])
+                assert payload is not None
+                arch = str(payload.get("arch", entry.get("arch", "resnet18-l3")))
+                grid = tuple(int(g) for g in payload.get("spatial_grid", (6, 12)))
                 has_aux = any(k.startswith("aux_head.") for k in raw_state)
-                model = GrandPrixResNet(blocks=blocks, spatial_grid=grid, dropout=0.0)
+                if arch.startswith("convnext"):
+                    model: nn.Module = GrandPrixConvNeXt(spatial_grid=grid, dropout=0.0)
+                else:
+                    blocks = tuple(int(b) for b in payload.get("blocks", (2, 2, 2)))
+                    model = GrandPrixResNet(blocks=blocks, spatial_grid=grid, dropout=0.0)
                 state = {k: (v.float() if v.is_floating_point() else v) for k, v in raw_state.items()}
-                model.load_state_dict(state, strict=False)
+                missing, unexpected = model.load_state_dict(state, strict=False)
+                bad_missing = [k for k in missing if has_aux or not k.startswith("aux_head.")]
+                if bad_missing or unexpected:
+                    raise RuntimeError(
+                        f"Incomplete or mismatched checkpoint {raw_files}: "
+                        f"missing={bad_missing[:5]}, unexpected={unexpected[:5]}"
+                    )
                 model.eval()
                 model.to(device)
                 models.append((model, float(entry.get("weight", 1.0)) / total_w, has_aux))
@@ -317,13 +426,14 @@ class Driver:
             ckpt_path = weights_dir / CHECKPOINT_FILE
             if not ckpt_path.is_file():
                 raise FileNotFoundError(
-                    f"Missing staged checkpoint {ckpt_path}; stage {V2_MANIFEST_FILE} or {CHECKPOINT_FILE}"
+                    f"Missing staged checkpoint {ckpt_path}; stage {V3_MANIFEST_FILE}, {V2_MANIFEST_FILE}, or {CHECKPOINT_FILE}"
                 )
             payload = torch.load(ckpt_path, map_location=torch.device("cpu"), weights_only=True)
             if not isinstance(payload, dict) or payload.get("format") != CHECKPOINT_FORMAT:
                 raise ValueError(f"Expected {CHECKPOINT_FORMAT} checkpoint in {ckpt_path}")
             self._input_height = INPUT_HEIGHT
             self._input_width = INPUT_WIDTH
+            self._use_flip_tta = False
             self._speed_scale_boost = float(payload.get("speed_boost", 1.0))
             self._straight_bonus_max = float(payload.get("straight_bonus_max", 0.0))
             self._max_speed_cap = float(payload.get("max_speed_cap", 7.4))
@@ -342,10 +452,11 @@ class Driver:
         self._models = models
         self._recent_base_speeds.clear()
 
-        # Warmup forward pass during load() so first tick has zero JIT/CUDA-init latency
+        # Warmup forward pass during load() matching runtime batch size (2 if TTA, else 1)
+        bsz = 2 if self._use_flip_tta else 1
         with torch.inference_mode():
-            dummy_img = torch.zeros((1, 3, self._input_height, self._input_width), dtype=torch.float32, device=device)
-            dummy_sc = torch.zeros((1, NUM_SCALAR_FEATURES), dtype=torch.float32, device=device)
+            dummy_img = torch.zeros((bsz, 3, self._input_height, self._input_width), dtype=torch.float32, device=device)
+            dummy_sc = torch.zeros((bsz, NUM_SCALAR_FEATURES), dtype=torch.float32, device=device)
             for m, _, has_aux in self._models:
                 _ = m(dummy_img, dummy_sc, return_aux=has_aux)
             if device.type == "cuda":
@@ -414,6 +525,13 @@ class Driver:
             device=self._device,
         )
 
+        if self._use_flip_tta:
+            img_in = torch.cat((img, img.flip(-1)), dim=0)
+            sc_in = scalars.expand(2, -1)
+        else:
+            img_in = img
+            sc_in = scalars
+
         with torch.inference_mode():
             steer_norm = 0.0
             speed_norm = 0.0
@@ -422,16 +540,26 @@ class Driver:
             aux_weight_sum = 0.0
             for m, w, has_aux in self._models:
                 if has_aux:
-                    out, aux = m(img, scalars, return_aux=True)
-                    steer_norm += w * float(out[0, 0].item())
-                    speed_norm += w * float(out[0, 1].item())
-                    curv_sum += w * float(aux[0, 0].item())
-                    rec_logit_sum += w * float(aux[0, 1].item())
+                    out, aux = m(img_in, sc_in, return_aux=True)
+                    if self._use_flip_tta:
+                        steer_norm += w * 0.5 * float(out[0, 0].item() - out[1, 0].item())
+                        speed_norm += w * 0.5 * float(out[0, 1].item() + out[1, 1].item())
+                        curv_sum += w * 0.5 * float(aux[0, 0].item() - aux[1, 0].item())
+                        rec_logit_sum += w * 0.5 * float(aux[0, 1].item() + aux[1, 1].item())
+                    else:
+                        steer_norm += w * float(out[0, 0].item())
+                        speed_norm += w * float(out[0, 1].item())
+                        curv_sum += w * float(aux[0, 0].item())
+                        rec_logit_sum += w * float(aux[0, 1].item())
                     aux_weight_sum += w
                 else:
-                    out = m(img, scalars, return_aux=False)
-                    steer_norm += w * float(out[0, 0].item())
-                    speed_norm += w * float(out[0, 1].item())
+                    out = m(img_in, sc_in, return_aux=False)
+                    if self._use_flip_tta:
+                        steer_norm += w * 0.5 * float(out[0, 0].item() - out[1, 0].item())
+                        speed_norm += w * 0.5 * float(out[0, 1].item() + out[1, 1].item())
+                    else:
+                        steer_norm += w * float(out[0, 0].item())
+                        speed_norm += w * float(out[0, 1].item())
 
         steering = float(np.clip(steer_norm * STEER_SCALE, -STEER_LIMIT, STEER_LIMIT))
         base_speed = float(np.clip(speed_norm * SPEED_SCALE * self._speed_scale_boost, 0.8, self._max_speed_cap))
