@@ -44,6 +44,11 @@ DEFAULT_V3_SPEED_BOOST = 1.65
 DEFAULT_V3_STRAIGHT_BONUS = 3.5
 DEFAULT_V3_MAX_SPEED = 8.0
 DEFAULT_V3_A_LAT_MAX = 7.8
+DEFAULT_V4_LOW_BOOST = 1.45
+DEFAULT_V4_HIGH_BOOST = 2.35
+DEFAULT_V4_MAX_SPEED = 8.2
+DEFAULT_V4_A_LAT_MAX = 8.8
+DEFAULT_V4_A_LAT_CURV = 8.8
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -351,10 +356,14 @@ class Driver:
         self._input_width: int = INPUT_WIDTH
         self._use_flip_tta: bool = False
         self._speed_scale_boost: float = 1.0
+        self._low_speed_boost: float = 1.0
+        self._high_speed_boost: float = 1.0
         self._straight_bonus_max: float = 0.0
         self._track_length_m: float = 400.0
         self._max_speed_cap: float = 7.4
         self._a_lat_max: float = 0.0
+        self._a_lat_curv: float = 0.0
+        self._speed_invariant: bool = False
         self._recent_base_speeds: deque[float] = deque(maxlen=4)
 
     def choose_starting_tyre(self, race_info: dict) -> str:
@@ -368,6 +377,10 @@ class Driver:
             )
         weights_dir = Path(weights_dir)
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        if device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
+            torch.backends.cudnn.benchmark = True
         models: list[tuple[nn.Module, float, bool]] = []
 
         manifest_path = None
@@ -383,16 +396,31 @@ class Driver:
             self._input_height = int(meta.get("input_height", INPUT_HEIGHT))
             self._input_width = int(meta.get("input_width", INPUT_WIDTH))
             self._use_flip_tta = bool(meta.get("use_flip_tta", False)) and device.type == "cuda"
-            if is_v3:
+            self._speed_invariant = bool(meta.get("speed_invariant", False))
+            if self._speed_invariant:
+                self._low_speed_boost = float(meta.get("low_speed_boost", DEFAULT_V4_LOW_BOOST))
+                self._high_speed_boost = float(meta.get("high_speed_boost", DEFAULT_V4_HIGH_BOOST))
+                self._speed_scale_boost = self._high_speed_boost
+                self._straight_bonus_max = float(meta.get("straight_bonus_max", DEFAULT_V3_STRAIGHT_BONUS))
+                self._max_speed_cap = float(meta.get("v4_max_speed_cap", DEFAULT_V4_MAX_SPEED))
+                self._a_lat_max = float(meta.get("a_lat_max", DEFAULT_V4_A_LAT_MAX))
+                self._a_lat_curv = float(meta.get("a_lat_curv", DEFAULT_V4_A_LAT_CURV))
+            elif is_v3:
                 self._speed_scale_boost = max(float(meta.get("speed_boost", DEFAULT_V3_SPEED_BOOST)), DEFAULT_V3_SPEED_BOOST)
+                self._low_speed_boost = self._speed_scale_boost
+                self._high_speed_boost = self._speed_scale_boost
                 self._straight_bonus_max = max(float(meta.get("straight_bonus_max", DEFAULT_V3_STRAIGHT_BONUS)), DEFAULT_V3_STRAIGHT_BONUS)
                 self._max_speed_cap = max(float(meta.get("max_speed_cap", DEFAULT_V3_MAX_SPEED)), DEFAULT_V3_MAX_SPEED)
                 self._a_lat_max = float(meta.get("a_lat_max", DEFAULT_V3_A_LAT_MAX))
+                self._a_lat_curv = 0.0
             else:
                 self._speed_scale_boost = float(meta.get("speed_boost", 1.0))
+                self._low_speed_boost = self._speed_scale_boost
+                self._high_speed_boost = self._speed_scale_boost
                 self._straight_bonus_max = float(meta.get("straight_bonus_max", 1.25))
                 self._max_speed_cap = float(meta.get("max_speed_cap", 7.4))
                 self._a_lat_max = float(meta.get("a_lat_max", 0.0))
+                self._a_lat_curv = 0.0
             entries = meta["members"]
             total_w = sum(float(e.get("weight", 1.0)) for e in entries)
             weights_root = Path(os.path.abspath(weights_dir))
@@ -475,26 +503,22 @@ class Driver:
         self._models = models
         self._recent_base_speeds.clear()
 
-        # Full end-to-end warmup during load() (preprocessing + flip TTA + bf16 autocast + models)
-        # so tick 0 has zero cold-start CUDA kernel / allocator latency spike.
-        dummy_raw = np.zeros((240, 320, 3), dtype=np.uint8)
+        # Full end-to-end warmup during load() (both 240x320 Godot & 120x160 sim shapes + flip TTA + fp32/TF32)
+        # so tick 0 has zero cold-start CUDA kernel / cuDNN algorithm selection latency spike.
         with torch.inference_mode():
-            for _ in range(3):
-                w_img = preprocess_frame_numpy(
-                    dummy_raw, target_height=self._input_height, target_width=self._input_width
-                ).to(device, non_blocking=False)
-                w_sc = torch.zeros((1, NUM_SCALAR_FEATURES), dtype=torch.float32, device=device)
-                if self._use_flip_tta:
-                    w_img_in = torch.cat((w_img, w_img.flip(-1)), dim=0)
-                    w_sc_in = w_sc.expand(2, -1)
-                else:
-                    w_img_in = w_img
-                    w_sc_in = w_sc
-                if device.type == "cuda":
-                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
-                        for m, _, has_aux in self._models:
-                            _ = m(w_img_in, w_sc_in, return_aux=has_aux)
-                else:
+            for shape in ((240, 320, 3), (120, 160, 3)):
+                dummy_raw = np.zeros(shape, dtype=np.uint8)
+                for _ in range(3):
+                    w_img = preprocess_frame_numpy(
+                        dummy_raw, target_height=self._input_height, target_width=self._input_width
+                    ).to(device, non_blocking=False)
+                    w_sc = torch.zeros((1, NUM_SCALAR_FEATURES), dtype=torch.float32, device=device)
+                    if self._use_flip_tta:
+                        w_img_in = torch.cat((w_img, w_img.flip(-1)), dim=0)
+                        w_sc_in = w_sc.expand(2, -1)
+                    else:
+                        w_img_in = w_img
+                        w_sc_in = w_sc
                     for m, _, has_aux in self._models:
                         _ = m(w_img_in, w_sc_in, return_aux=has_aux)
             if device.type == "cuda":
@@ -557,8 +581,9 @@ class Driver:
             target_height=self._input_height,
             target_width=self._input_width,
         ).to(self._device, non_blocking=False)
+        speed_feat = 0.0 if self._speed_invariant else (speed_mps / SPEED_SCALE)
         scalars = torch.tensor(
-            [[speed_mps / SPEED_SCALE, wear_val, has_wear, is_race]],
+            [[speed_feat, wear_val, has_wear, is_race]],
             dtype=torch.float32,
             device=self._device,
         )
@@ -576,76 +601,90 @@ class Driver:
             curv_sum = 0.0
             rec_logit_sum = 0.0
             aux_weight_sum = 0.0
-            ctx = (
-                torch.amp.autocast("cuda", dtype=torch.bfloat16)
-                if self._device.type == "cuda"
-                else torch.inference_mode()
-            )
-            with ctx:
-                for m, w, has_aux in self._models:
-                    if has_aux:
-                        out, aux = m(img_in, sc_in, return_aux=True)
-                        if self._use_flip_tta:
-                            steer_norm += w * 0.5 * float(out[0, 0].item() - out[1, 0].item())
-                            speed_norm += w * 0.5 * float(out[0, 1].item() + out[1, 1].item())
-                            curv_sum += w * 0.5 * float(aux[0, 0].item() - aux[1, 0].item())
-                            rec_logit_sum += w * 0.5 * float(aux[0, 1].item() + aux[1, 1].item())
-                        else:
-                            steer_norm += w * float(out[0, 0].item())
-                            speed_norm += w * float(out[0, 1].item())
-                            curv_sum += w * float(aux[0, 0].item())
-                            rec_logit_sum += w * float(aux[0, 1].item())
-                        aux_weight_sum += w
+            for m, w, has_aux in self._models:
+                if has_aux:
+                    out, aux = m(img_in, sc_in, return_aux=True)
+                    if self._use_flip_tta:
+                        steer_norm += w * 0.5 * float(out[0, 0].item() - out[1, 0].item())
+                        speed_norm += w * 0.5 * float(out[0, 1].item() + out[1, 1].item())
+                        curv_sum += w * 0.5 * float(aux[0, 0].item() - aux[1, 0].item())
+                        rec_logit_sum += w * 0.5 * float(aux[0, 1].item() + aux[1, 1].item())
                     else:
-                        out = m(img_in, sc_in, return_aux=False)
-                        if self._use_flip_tta:
-                            steer_norm += w * 0.5 * float(out[0, 0].item() - out[1, 0].item())
-                            speed_norm += w * 0.5 * float(out[0, 1].item() + out[1, 1].item())
-                        else:
-                            steer_norm += w * float(out[0, 0].item())
-                            speed_norm += w * float(out[0, 1].item())
+                        steer_norm += w * float(out[0, 0].item())
+                        speed_norm += w * float(out[0, 1].item())
+                        curv_sum += w * float(aux[0, 0].item())
+                        rec_logit_sum += w * float(aux[0, 1].item())
+                    aux_weight_sum += w
+                else:
+                    out = m(img_in, sc_in, return_aux=False)
+                    if self._use_flip_tta:
+                        steer_norm += w * 0.5 * float(out[0, 0].item() - out[1, 0].item())
+                        speed_norm += w * 0.5 * float(out[0, 1].item() + out[1, 1].item())
+                    else:
+                        steer_norm += w * float(out[0, 0].item())
+                        speed_norm += w * float(out[0, 1].item())
 
         steering = float(np.clip(steer_norm * STEER_SCALE, -STEER_LIMIT, STEER_LIMIT))
         raw_base_speed = float(np.clip(speed_norm * SPEED_SCALE, 0.8, self._max_speed_cap))
-        base_speed = float(np.clip(raw_base_speed * self._speed_scale_boost, 0.8, self._max_speed_cap))
-        target_speed = base_speed
-
-        # Curvature-gated straight-line speed boost: unlocks up to 8.0 m/s on verified open straights
-        # while dropping cleanly back to base_speed before braking zones, corners, recovery, or traffic.
         self._recent_base_speeds.append(raw_base_speed)
         recent_drop = max(self._recent_base_speeds) - raw_base_speed
         opponents = getattr(observation, "opponents", ())
-        if (
-            self._straight_bonus_max > 0.0
-            and aux_weight_sum > 0.0
-            and abs(steering) < 0.045
-            and raw_base_speed > 4.90
-            and recent_drop < 0.08
-            and not _has_opponent_ahead(opponents)
-        ):
-            curv_abs = abs(curv_sum / aux_weight_sum) / 5.0
-            rec_logit = rec_logit_sum / aux_weight_sum
-            rec_prob = 1.0 / (1.0 + float(np.exp(-np.clip(rec_logit, -20.0, 20.0))))
-            if curv_abs < 0.028 and rec_prob < 0.25:
-                straight_conf = (
-                    (1.0 - abs(steering) / 0.045)
-                    * (1.0 - curv_abs / 0.028)
-                    * min(1.0, (raw_base_speed - 4.90) / 0.35)
-                )
-                target_speed = min(self._max_speed_cap, base_speed + self._straight_bonus_max * straight_conf)
+        curv_abs = (abs(curv_sum / aux_weight_sum) / 5.0) if aux_weight_sum > 0.0 else 0.0
 
-        # Physics lateral-grip ceiling: v_max = sqrt(a_lat_eff * L / tan(|steer|)),
-        # scaled dynamically by tyre/dirty-air grip_fraction to prevent hairpin understeer & excursions.
+        if self._speed_invariant:
+            # v4 braking-preserving nonlinear speed curve: respects hairpins & braking zones
+            # while unlocking full straight-line pace.
+            t_ramp = float(np.clip((raw_base_speed - 2.6) / 1.4, 0.0, 1.0))
+            boost = self._low_speed_boost + (self._high_speed_boost - self._low_speed_boost) * t_ramp
+            if recent_drop > 0.20:
+                brake_fade = float(np.clip((recent_drop - 0.20) / 0.50, 0.0, 1.0))
+                boost = boost * (1.0 - brake_fade) + 1.15 * brake_fade
+            target_speed = float(np.clip(raw_base_speed * boost, 0.8, self._max_speed_cap))
+            if (
+                abs(steering) < 0.06
+                and curv_abs < 0.05
+                and raw_base_speed > 3.6
+                and recent_drop < 0.12
+                and not _has_opponent_ahead(opponents)
+            ):
+                target_speed = self._max_speed_cap
+        else:
+            base_speed = float(np.clip(raw_base_speed * self._speed_scale_boost, 0.8, self._max_speed_cap))
+            target_speed = base_speed
+            if (
+                self._straight_bonus_max > 0.0
+                and aux_weight_sum > 0.0
+                and abs(steering) < 0.045
+                and raw_base_speed > 4.90
+                and recent_drop < 0.08
+                and not _has_opponent_ahead(opponents)
+            ):
+                rec_logit = rec_logit_sum / aux_weight_sum
+                rec_prob = 1.0 / (1.0 + float(np.exp(-np.clip(rec_logit, -20.0, 20.0))))
+                if curv_abs < 0.028 and rec_prob < 0.25:
+                    straight_conf = (
+                        (1.0 - abs(steering) / 0.045)
+                        * (1.0 - curv_abs / 0.028)
+                        * min(1.0, (raw_base_speed - 4.90) / 0.35)
+                    )
+                    target_speed = min(self._max_speed_cap, base_speed + self._straight_bonus_max * straight_conf)
+
+        # Dual physics lateral-grip ceiling:
+        # 1) Steering ceiling: v_lat = sqrt(a_lat * grip * L / tan(|steer|))
+        # 2) Curvature lookahead ceiling (pre-turn-in): v_curv = sqrt(a_lat_curv * grip / |curv|)
+        grip_frac = 1.0
+        if situation is not None:
+            grip_val = getattr(situation, "grip_fraction", None)
+            if grip_val is not None and np.isfinite(grip_val):
+                grip_frac = max(0.45, min(1.0, float(grip_val)))
         if self._a_lat_max > 0.0 and abs(steering) > 0.02:
-            grip_frac = 1.0
-            if situation is not None:
-                grip_val = getattr(situation, "grip_fraction", None)
-                if grip_val is not None and np.isfinite(grip_val):
-                    grip_frac = max(0.45, min(1.0, float(grip_val)))
             v_lat_cap = float(
                 np.sqrt(self._a_lat_max * grip_frac * WHEELBASE_M / max(float(np.tan(abs(steering))), 1e-4))
             )
             target_speed = min(target_speed, max(1.0, v_lat_cap))
+        if self._a_lat_curv > 0.0 and aux_weight_sum > 0.0 and curv_abs > 0.05:
+            v_curv_cap = float(np.sqrt(self._a_lat_curv * grip_frac / curv_abs))
+            target_speed = min(target_speed, max(1.0, v_curv_cap))
 
         # Grip-aware cornering speed scaling (handles worn tyres & dirty air in corners)
         if situation is not None:
