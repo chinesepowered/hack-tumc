@@ -258,6 +258,64 @@ class GrandPrixConvNeXt(nn.Module):
         return action
 
 
+class GrandPrixFastStudent(nn.Module):
+    """Distilled 435K-param SlimResNet (~2 ms B=1 / ~3 ms flip-TTA on 1 CPU thread)."""
+
+    def __init__(
+        self,
+        channels: tuple[int, int, int] = (32, 64, 128),
+        spatial_grid: tuple[int, int] = (4, 8),
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        c1, c2, c3 = channels
+        self.spatial_grid = tuple(spatial_grid)
+        self.stem = nn.Sequential(
+            nn.Conv2d(3, c1, kernel_size=5, stride=2, padding=2, bias=False),
+            nn.BatchNorm2d(c1),
+            nn.ReLU(inplace=True),
+            nn.MaxPool2d(kernel_size=3, stride=2, padding=1),
+        )
+        self.layer1 = _make_layer(c1, c1, 1, stride=1)
+        self.layer2 = _make_layer(c1, c2, 1, stride=2)
+        self.layer3 = _make_layer(c2, c3, 1, stride=2)
+        self.spatial_proj = nn.Sequential(
+            nn.Conv2d(c3, 16, kernel_size=1, bias=False),
+            nn.BatchNorm2d(16),
+            nn.ReLU(inplace=True),
+        )
+        feat_dim = 16 * self.spatial_grid[0] * self.spatial_grid[1] + c3
+        self.head = nn.Sequential(
+            nn.Linear(feat_dim, 128),
+            nn.ReLU(inplace=True),
+            nn.Dropout(dropout),
+            nn.Linear(128, 2),
+        )
+        self.aux_head = nn.Sequential(
+            nn.Linear(feat_dim, 64),
+            nn.ReLU(inplace=True),
+            nn.Linear(64, 3),
+        )
+        self.register_buffer(
+            "mean", torch.tensor(IMAGENET_MEAN, dtype=torch.float32).view(1, 3, 1, 1), persistent=False
+        )
+        self.register_buffer(
+            "std", torch.tensor(IMAGENET_STD, dtype=torch.float32).view(1, 3, 1, 1), persistent=False
+        )
+
+    def forward(self, x: torch.Tensor, scalars: torch.Tensor, return_aux: bool = False):
+        x = (x - self.mean) / self.std
+        x = self.layer3(self.layer2(self.layer1(self.stem(x))))
+        spatial = self.spatial_proj(x)
+        if spatial.shape[-2:] != self.spatial_grid:
+            spatial = F.adaptive_avg_pool2d(spatial, self.spatial_grid)
+        feat = torch.cat((spatial.flatten(1), x.mean(dim=(2, 3))), dim=1)
+        action = self.head(feat)
+        if return_aux:
+            return action, self.aux_head(feat)
+        return action
+
+
 def preprocess_frame_numpy(
     frame: np.ndarray,
     target_height: int = INPUT_HEIGHT,
@@ -489,6 +547,18 @@ class Driver:
                 self._a_lat_max = float(meta.get("a_lat_max", 0.0))
                 self._a_lat_curv = 0.0
             entries = meta["members"]
+            cpu_student_entry = meta.get("cpu_student")
+            use_cpu_student = (
+                device.type == "cpu"
+                and isinstance(cpu_student_entry, dict)
+                and bool(cpu_student_entry.get("file"))
+                and (weights_dir / str(cpu_student_entry["file"])).is_file()
+            )
+            if use_cpu_student:
+                self._input_height = int(cpu_student_entry.get("input_height", 64))
+                self._input_width = int(cpu_student_entry.get("input_width", 128))
+                self._use_flip_tta = bool(cpu_student_entry.get("use_flip_tta", True))
+                entries = [cpu_student_entry]
             total_w = sum(float(e.get("weight", 1.0)) for e in entries)
             weights_root = Path(os.path.abspath(weights_dir))
             for entry in entries:
@@ -496,9 +566,8 @@ class Driver:
                 if not isinstance(raw_files, list) or not raw_files:
                     raise ValueError("Ensemble member entry must define 'file' or non-empty 'files'")
                 entry_arch = str(entry.get("arch", ""))
-                # On CPU fallback (e.g. single-threaded worker), keep a single lightweight ResNet member
-                # so every tick stays ~14 ms (well under the 50 ms race deadline with 3.5x headroom).
-                if device.type == "cpu":
+                # On CPU fallback without a distilled student, keep a single lightweight ResNet member.
+                if device.type == "cpu" and not use_cpu_student:
                     if entry_arch.startswith("convnext") and any(
                         not str(e.get("arch", "")).startswith("convnext") for e in entries
                     ):
@@ -525,8 +594,11 @@ class Driver:
                 arch = str(payload.get("arch", entry.get("arch", "resnet18-l3")))
                 grid = tuple(int(g) for g in payload.get("spatial_grid", (6, 12)))
                 has_aux = any(k.startswith("aux_head.") for k in raw_state)
-                if arch.startswith("convnext"):
-                    model: nn.Module = GrandPrixConvNeXt(spatial_grid=grid, dropout=0.0)
+                if arch.startswith("fast-student"):
+                    chs = tuple(int(c) for c in payload.get("channels", (32, 64, 128)))
+                    model: nn.Module = GrandPrixFastStudent(channels=chs, spatial_grid=grid, dropout=0.0)
+                elif arch.startswith("convnext"):
+                    model = GrandPrixConvNeXt(spatial_grid=grid, dropout=0.0)
                 else:
                     blocks = tuple(int(b) for b in payload.get("blocks", (2, 2, 2)))
                     model = GrandPrixResNet(blocks=blocks, spatial_grid=grid, dropout=0.0)
