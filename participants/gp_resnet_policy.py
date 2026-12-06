@@ -427,6 +427,7 @@ class Driver:
         self._tier_idx: int = 0
         self._slow_tick_streak: int = 0
         self._pass_side: int = 0
+        self._last_tick: int = -1
 
     def choose_starting_tyre(self, race_info: dict) -> str:
         self._track_length_m = float(race_info.get("track_length_m", 400.0))
@@ -572,6 +573,7 @@ class Driver:
         self._recent_base_speeds.clear()
         self._slow_tick_streak = 0
         self._pass_side = 0
+        self._last_tick = -1
         try:
             from simulation.grand_prix.policy import Action
             self._action_cls = Action
@@ -787,6 +789,13 @@ class Driver:
 
         if not self._models:
             raise RuntimeError("load(weights_dir) must be called before drive()")
+
+        tick = int(getattr(observation, "tick", 0))
+        if tick == 0 or tick < self._last_tick:
+            self._recent_base_speeds.clear()
+            self._pass_side = 0
+            self._slow_tick_streak = 0
+        self._last_tick = tick
 
         speed_mps = float(getattr(observation, "speed_mps", 0.0))
         if not np.isfinite(speed_mps):

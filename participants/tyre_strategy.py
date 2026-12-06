@@ -188,7 +188,7 @@ def recommend_pit_action(observation, *, track_length_m: float = 400.0) -> tuple
 
     should_pit = (
         (must_serve and (near_cliff or optimal_split or last_window_lap))
-        or (wear >= spec["cliff_wear"] + 0.05 and remaining >= 2)
+        or (not must_serve and wear >= spec["cliff_wear"] + 0.12 and remaining >= 4)
     )
     if not should_pit:
         return False, None
