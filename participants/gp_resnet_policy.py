@@ -52,13 +52,14 @@ DEFAULT_V4_HIGH_BOOST = 3.40
 DEFAULT_V4_MAX_SPEED = 8.5
 DEFAULT_V4_A_LAT_MAX = 13.5
 DEFAULT_V4_A_LAT_CURV = 14.0
-DEFAULT_V4_QUALI_LOW_BOOST = 3.10
-DEFAULT_V4_QUALI_HIGH_BOOST = 4.20
-DEFAULT_V4_QUALI_A_LAT_MAX = 16.5
-DEFAULT_V4_QUALI_A_LAT_CURV = 18.0
-TARGET_LOAD_P95_MS = 16.0
-WATCHDOG_SOFT_MS = 22.0
-WATCHDOG_HARD_MS = 28.0
+DEFAULT_V4_QUALI_LOW_BOOST = 2.95
+DEFAULT_V4_QUALI_HIGH_BOOST = 3.85
+DEFAULT_V4_QUALI_A_LAT_MAX = 15.2
+DEFAULT_V4_QUALI_A_LAT_CURV = 16.0
+TARGET_LOAD_P95_MS = 12.0
+WATCHDOG_SOFT_MS = 18.0
+WATCHDOG_HARD_MS = 24.0
+WATCHDOG_PANIC_MS = 34.0
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -734,7 +735,9 @@ class Driver:
             candidates.append((False, self._renorm_models([convnexts[0], resnets[0]])))
         if len(resnets) >= 2 and len(resnets) < len(models):
             candidates.append((False, self._renorm_models(resnets[:2])))
-        if resnets and len(models) > 1:
+        if convnexts and len(models) > 1:
+            candidates.append((False, self._renorm_models([convnexts[0]])))
+        elif resnets and len(models) > 1:
             candidates.append((False, self._renorm_models([resnets[0]])))
         elif len(models) > 1:
             candidates.append((False, self._renorm_models([models[0]])))
@@ -998,11 +1001,15 @@ class Driver:
             pit_request=pit_request,
             pit_compound=pit_compound,
         )
-        # Online latency watchdog: if contended hardware causes slow ticks mid-race,
-        # step down one pre-warmed tier immediately so we never breach the 50 ms limit.
+        # Online latency watchdog: if contended hardware causes slow ticks mid-race or Q3,
+        # step down immediately (or jump straight to the fastest tier on a >34 ms panic tick).
         if self._tier_idx + 1 < len(self._tiers):
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
-            if elapsed_ms >= WATCHDOG_HARD_MS:
+            if elapsed_ms >= WATCHDOG_PANIC_MS:
+                self._tier_idx = len(self._tiers) - 1
+                self._apply_tier(self._tier_idx)
+                self._slow_tick_streak = 0
+            elif elapsed_ms >= WATCHDOG_HARD_MS:
                 self._tier_idx += 1
                 self._apply_tier(self._tier_idx)
                 self._slow_tick_streak = 0
