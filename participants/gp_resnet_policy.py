@@ -412,7 +412,13 @@ class Driver:
                     blocks = tuple(int(b) for b in payload.get("blocks", (2, 2, 2)))
                     model = GrandPrixResNet(blocks=blocks, spatial_grid=grid, dropout=0.0)
                 state = {k: (v.float() if v.is_floating_point() else v) for k, v in raw_state.items()}
-                model.load_state_dict(state, strict=False)
+                missing, unexpected = model.load_state_dict(state, strict=False)
+                bad_missing = [k for k in missing if has_aux or not k.startswith("aux_head.")]
+                if bad_missing or unexpected:
+                    raise RuntimeError(
+                        f"Incomplete or mismatched checkpoint {raw_files}: "
+                        f"missing={bad_missing[:5]}, unexpected={unexpected[:5]}"
+                    )
                 model.eval()
                 model.to(device)
                 models.append((model, float(entry.get("weight", 1.0)) / total_w, has_aux))
