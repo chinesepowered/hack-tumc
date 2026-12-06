@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections import deque
 import gc
 import json
+import math
 import os
 from pathlib import Path
 import time
@@ -46,11 +47,11 @@ DEFAULT_V3_SPEED_BOOST = 1.65
 DEFAULT_V3_STRAIGHT_BONUS = 3.5
 DEFAULT_V3_MAX_SPEED = 8.0
 DEFAULT_V3_A_LAT_MAX = 7.8
-DEFAULT_V4_LOW_BOOST = 1.45
-DEFAULT_V4_HIGH_BOOST = 2.35
+DEFAULT_V4_LOW_BOOST = 2.50
+DEFAULT_V4_HIGH_BOOST = 3.40
 DEFAULT_V4_MAX_SPEED = 8.2
-DEFAULT_V4_A_LAT_MAX = 8.8
-DEFAULT_V4_A_LAT_CURV = 8.8
+DEFAULT_V4_A_LAT_MAX = 13.5
+DEFAULT_V4_A_LAT_CURV = 14.0
 TARGET_LOAD_P95_MS = 16.0
 WATCHDOG_SOFT_MS = 22.0
 WATCHDOG_HARD_MS = 28.0
@@ -329,7 +330,7 @@ def _radar_assist(
                 left_blocked = True
             elif -2.2 < lat < -0.35:
                 right_blocked = True
-        if 0.2 < lon < 4.5 and abs(lat) < 0.75:
+        if 0.2 < lon < 5.5 and abs(lat) < 0.72:
             if lon < closest_ahead_long:
                 closest_ahead_long = lon
                 closest_ahead = opp
@@ -339,18 +340,26 @@ def _radar_assist(
         lat = _get(closest_ahead, "lateral_m")
         closing = _get(closest_ahead, "closing_speed_mps")
 
-        if closing > 0.15 and lon < 3.8 and abs(steering) < 0.22:
+        # Speed-capped lateral passing nudge (never exceeds ~2.2 m/s^2 extra lateral accel)
+        if closing > 0.15 and lon < 4.2 and abs(steering) < 0.20:
             prefer_left = lat <= 0.0
+            max_nudge = min(0.045, math.atan(2.2 * WHEELBASE_M / max(speed_mps * speed_mps, 4.0)))
+            nudge = min(max_nudge, 0.035 * (4.2 - lon) / 2.8)
             if prefer_left and not left_blocked:
-                nudge = min(0.08, 0.04 * (3.8 - lon) / 2.5)
                 steering = float(np.clip(steering + nudge, -STEER_LIMIT, STEER_LIMIT))
             elif (not prefer_left) and not right_blocked:
-                nudge = min(0.08, 0.04 * (3.8 - lon) / 2.5)
                 steering = float(np.clip(steering - nudge, -STEER_LIMIT, STEER_LIMIT))
 
-        if lon < 1.8 and closing > 0.25:
-            safe_speed = max(1.2, speed_mps - 0.6 * closing)
-            target_speed = min(target_speed, safe_speed)
+        # Physics braking-distance speed matching so we never rear-end a slow or stopped car
+        if abs(lat) < 0.65 and closing > 0.10:
+            v_opp = max(0.0, speed_mps - closing)
+            d_req = max(0.0, (speed_mps * speed_mps - v_opp * v_opp) / (2.0 * 5.8)) + 0.90
+            if lon < 1.30:
+                target_speed = min(target_speed, max(0.4, v_opp - 0.25))
+            elif lon < d_req + 0.60:
+                blend = float(np.clip((d_req + 0.60 - lon) / 0.80, 0.0, 1.0))
+                safe_speed = target_speed * (1.0 - blend) + max(0.5, v_opp) * blend
+                target_speed = min(target_speed, safe_speed)
 
     return steering, target_speed
 
@@ -749,10 +758,16 @@ class Driver:
         has_wear = 1.0 if (is_race > 0.5 and wear is not None and np.isfinite(wear)) else 0.0
         wear_val = float(wear) if has_wear > 0.5 else 0.0
 
-        speed_feat = 0.0 if self._speed_invariant else (speed_mps / SPEED_SCALE)
+        # For v4 (speed_invariant), keep all neural-net scalar inputs at 0.0 so race-mode
+        # phase/tyre_wear flags never shift steering out of the clean vision manifold;
+        # grip_fraction, opponents, and pit strategy are handled deterministically below.
+        if self._speed_invariant:
+            speed_feat, nn_wear, nn_has_wear, nn_is_race = 0.0, 0.0, 0.0, 0.0
+        else:
+            speed_feat, nn_wear, nn_has_wear, nn_is_race = speed_mps / SPEED_SCALE, wear_val, has_wear, is_race
         with torch.inference_mode():
             steer_norm, speed_norm, curv_sum, rec_logit_sum, aux_weight_sum = self._forward_tier(
-                observation.frame, speed_feat, wear_val, has_wear, is_race
+                observation.frame, speed_feat, nn_wear, nn_has_wear, nn_is_race
             )
 
         steering = float(np.clip(steer_norm * STEER_SCALE, -STEER_LIMIT, STEER_LIMIT))
@@ -800,6 +815,10 @@ class Driver:
                     )
                     target_speed = min(self._max_speed_cap, base_speed + self._straight_bonus_max * straight_conf)
 
+        # Conservative radar collision avoidance & overtaking assist BEFORE lateral-grip cap
+        # so any passing steer nudge is automatically speed-capped to stay within tyre grip.
+        steering, target_speed = _radar_assist(steering, target_speed, speed_mps, opponents)
+
         # Dual physics lateral-grip ceiling:
         # 1) Steering ceiling: v_lat = sqrt(a_lat * grip * L / tan(|steer|))
         # 2) Curvature lookahead ceiling (pre-turn-in): v_curv = sqrt(a_lat_curv * grip / |curv|)
@@ -824,9 +843,6 @@ class Driver:
                 corner_weight = min(1.0, (abs(steering) - 0.08) / 0.22)
                 grip_scale = 1.0 - corner_weight * (1.0 - float(np.sqrt(max(0.45, float(grip)))))
                 target_speed = min(target_speed, max(0.8, target_speed * grip_scale))
-
-        # Conservative radar collision avoidance & overtaking assist (no-op in solo runs)
-        steering, target_speed = _radar_assist(steering, target_speed, speed_mps, opponents)
 
         pit_request, pit_compound = self._decide_pit(observation)
         action = Action(
