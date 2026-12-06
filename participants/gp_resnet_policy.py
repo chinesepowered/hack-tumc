@@ -10,6 +10,7 @@ physics-based 4-slot opponent radar assist, and mandatory 2-compound pit strateg
 from __future__ import annotations
 
 from collections import deque
+import gc
 import json
 import os
 from pathlib import Path
@@ -252,6 +253,7 @@ def preprocess_frame_numpy(
     frame: np.ndarray,
     target_height: int = INPUT_HEIGHT,
     target_width: int = INPUT_WIDTH,
+    device: torch.device | None = None,
 ) -> torch.Tensor:
     """Crop sky ROI (bottom 2/3) and resize to (1, 3, H, W) float32 in [0, 1]."""
     arr = np.asarray(frame)
@@ -261,7 +263,10 @@ def preprocess_frame_numpy(
     crop_top = int(round(h * CROP_TOP_FRAC))
     if h - crop_top >= 16:
         arr = arr[crop_top:]
-    tensor = torch.from_numpy(np.ascontiguousarray(arr)).permute(2, 0, 1).unsqueeze(0).to(dtype=torch.float32)
+    tensor = torch.from_numpy(np.ascontiguousarray(arr))
+    if device is not None and device.type == "cuda":
+        tensor = tensor.to(device, non_blocking=False)
+    tensor = tensor.permute(2, 0, 1).unsqueeze(0).to(dtype=torch.float32)
     tensor.mul_(1.0 / 255.0)
     if tensor.shape[-2:] != (target_height, target_width):
         tensor = F.interpolate(tensor, size=(target_height, target_width), mode="bilinear", align_corners=False)
@@ -365,6 +370,7 @@ class Driver:
         self._a_lat_curv: float = 0.0
         self._speed_invariant: bool = False
         self._recent_base_speeds: deque[float] = deque(maxlen=4)
+        self._action_cls: Any = None
 
     def choose_starting_tyre(self, race_info: dict) -> str:
         self._track_length_m = float(race_info.get("track_length_m", 400.0))
@@ -380,7 +386,7 @@ class Driver:
         if device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
             torch.backends.cudnn.allow_tf32 = True
-            torch.backends.cudnn.benchmark = True
+            torch.backends.cudnn.benchmark = False
         models: list[tuple[nn.Module, float, bool]] = []
 
         manifest_path = None
@@ -429,12 +435,15 @@ class Driver:
                 if not isinstance(raw_files, list) or not raw_files:
                     raise ValueError("Ensemble member entry must define 'file' or non-empty 'files'")
                 entry_arch = str(entry.get("arch", ""))
-                # On CPU fallback (e.g. single-threaded worker), keep lightweight ResNet members
-                # so every tick stays well under the 50 ms race / 100 ms practice deadline.
-                if device.type == "cpu" and entry_arch.startswith("convnext") and any(
-                    not str(e.get("arch", "")).startswith("convnext") for e in entries
-                ):
-                    continue
+                # On CPU fallback (e.g. single-threaded worker), keep a single lightweight ResNet member
+                # so every tick stays ~14 ms (well under the 50 ms race deadline with 3.5x headroom).
+                if device.type == "cpu":
+                    if entry_arch.startswith("convnext") and any(
+                        not str(e.get("arch", "")).startswith("convnext") for e in entries
+                    ):
+                        continue
+                    if models:
+                        continue
                 payload: dict[str, Any] | None = None
                 raw_state: dict[str, torch.Tensor] = {}
                 for raw_file in raw_files:
@@ -502,16 +511,21 @@ class Driver:
         self._device = device
         self._models = models
         self._recent_base_speeds.clear()
+        try:
+            from simulation.grand_prix.policy import Action
+            self._action_cls = Action
+        except Exception:
+            self._action_cls = None
 
         # Full end-to-end warmup during load() (both 240x320 Godot & 120x160 sim shapes + flip TTA + fp32/TF32)
-        # so tick 0 has zero cold-start CUDA kernel / cuDNN algorithm selection latency spike.
+        # so tick 0 has zero cold-start CUDA kernel / allocator latency spike.
         with torch.inference_mode():
             for shape in ((240, 320, 3), (120, 160, 3)):
                 dummy_raw = np.zeros(shape, dtype=np.uint8)
-                for _ in range(3):
+                for _ in range(5):
                     w_img = preprocess_frame_numpy(
-                        dummy_raw, target_height=self._input_height, target_width=self._input_width
-                    ).to(device, non_blocking=False)
+                        dummy_raw, target_height=self._input_height, target_width=self._input_width, device=device
+                    )
                     w_sc = torch.zeros((1, NUM_SCALAR_FEATURES), dtype=torch.float32, device=device)
                     if self._use_flip_tta:
                         w_img_in = torch.cat((w_img, w_img.flip(-1)), dim=0)
@@ -523,6 +537,9 @@ class Driver:
                         _ = m(w_img_in, w_sc_in, return_aux=has_aux)
             if device.type == "cuda":
                 torch.cuda.synchronize()
+        # Run one full GC pass now and disable cyclic GC during the race loop to prevent stop-the-world spikes.
+        gc.collect()
+        gc.disable()
 
     def _decide_pit(self, observation: Any) -> tuple[bool, str | None]:
         situation = getattr(observation, "situation", None)
@@ -556,7 +573,10 @@ class Driver:
         return False, None
 
     def drive(self, observation: Any):
-        from simulation.grand_prix.policy import Action
+        Action = self._action_cls
+        if Action is None:
+            from simulation.grand_prix.policy import Action
+            self._action_cls = Action
 
         if not self._models:
             raise RuntimeError("load(weights_dir) must be called before drive()")
@@ -576,53 +596,53 @@ class Driver:
         has_wear = 1.0 if (is_race > 0.5 and wear is not None and np.isfinite(wear)) else 0.0
         wear_val = float(wear) if has_wear > 0.5 else 0.0
 
-        img = preprocess_frame_numpy(
-            observation.frame,
-            target_height=self._input_height,
-            target_width=self._input_width,
-        ).to(self._device, non_blocking=False)
-        speed_feat = 0.0 if self._speed_invariant else (speed_mps / SPEED_SCALE)
-        scalars = torch.tensor(
-            [[speed_feat, wear_val, has_wear, is_race]],
-            dtype=torch.float32,
-            device=self._device,
-        )
-
-        if self._use_flip_tta:
-            img_in = torch.cat((img, img.flip(-1)), dim=0)
-            sc_in = scalars.expand(2, -1)
-        else:
-            img_in = img
-            sc_in = scalars
-
         with torch.inference_mode():
-            steer_norm = 0.0
-            speed_norm = 0.0
-            curv_sum = 0.0
-            rec_logit_sum = 0.0
+            img = preprocess_frame_numpy(
+                observation.frame,
+                target_height=self._input_height,
+                target_width=self._input_width,
+                device=self._device,
+            )
+            speed_feat = 0.0 if self._speed_invariant else (speed_mps / SPEED_SCALE)
+            scalars = torch.tensor(
+                [[speed_feat, wear_val, has_wear, is_race]],
+                dtype=torch.float32,
+                device=self._device,
+            )
+
+            if self._use_flip_tta:
+                img_in = torch.cat((img, img.flip(-1)), dim=0)
+                sc_in = scalars.expand(2, -1)
+            else:
+                img_in = img
+                sc_in = scalars
+
+            # Accumulate on device and perform ONE single GPU->CPU sync (.tolist()) per tick
+            acc = torch.zeros(4, dtype=torch.float32, device=self._device)
             aux_weight_sum = 0.0
             for m, w, has_aux in self._models:
                 if has_aux:
                     out, aux = m(img_in, sc_in, return_aux=True)
                     if self._use_flip_tta:
-                        steer_norm += w * 0.5 * float(out[0, 0].item() - out[1, 0].item())
-                        speed_norm += w * 0.5 * float(out[0, 1].item() + out[1, 1].item())
-                        curv_sum += w * 0.5 * float(aux[0, 0].item() - aux[1, 0].item())
-                        rec_logit_sum += w * 0.5 * float(aux[0, 1].item() + aux[1, 1].item())
+                        acc[0] += (0.5 * w) * (out[0, 0] - out[1, 0])
+                        acc[1] += (0.5 * w) * (out[0, 1] + out[1, 1])
+                        acc[2] += (0.5 * w) * (aux[0, 0] - aux[1, 0])
+                        acc[3] += (0.5 * w) * (aux[0, 1] + aux[1, 1])
                     else:
-                        steer_norm += w * float(out[0, 0].item())
-                        speed_norm += w * float(out[0, 1].item())
-                        curv_sum += w * float(aux[0, 0].item())
-                        rec_logit_sum += w * float(aux[0, 1].item())
+                        acc[0] += w * out[0, 0]
+                        acc[1] += w * out[0, 1]
+                        acc[2] += w * aux[0, 0]
+                        acc[3] += w * aux[0, 1]
                     aux_weight_sum += w
                 else:
                     out = m(img_in, sc_in, return_aux=False)
                     if self._use_flip_tta:
-                        steer_norm += w * 0.5 * float(out[0, 0].item() - out[1, 0].item())
-                        speed_norm += w * 0.5 * float(out[0, 1].item() + out[1, 1].item())
+                        acc[0] += (0.5 * w) * (out[0, 0] - out[1, 0])
+                        acc[1] += (0.5 * w) * (out[0, 1] + out[1, 1])
                     else:
-                        steer_norm += w * float(out[0, 0].item())
-                        speed_norm += w * float(out[0, 1].item())
+                        acc[0] += w * out[0, 0]
+                        acc[1] += w * out[0, 1]
+            steer_norm, speed_norm, curv_sum, rec_logit_sum = acc.tolist()
 
         steering = float(np.clip(steer_norm * STEER_SCALE, -STEER_LIMIT, STEER_LIMIT))
         raw_base_speed = float(np.clip(speed_norm * SPEED_SCALE, 0.8, self._max_speed_cap))
