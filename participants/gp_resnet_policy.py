@@ -489,6 +489,7 @@ class Driver:
         self._slow_tick_streak: int = 0
         self._pass_side: int = 0
         self._last_tick: int = -1
+        self._stuck_ticks: int = 0
 
     def choose_starting_tyre(self, race_info: dict) -> str:
         self._track_length_m = float(race_info.get("track_length_m", 400.0))
@@ -652,6 +653,7 @@ class Driver:
         self._slow_tick_streak = 0
         self._pass_side = 0
         self._last_tick = -1
+        self._stuck_ticks = 0
         try:
             from simulation.grand_prix.policy import Action
             self._action_cls = Action
@@ -876,6 +878,7 @@ class Driver:
             self._recent_base_speeds.clear()
             self._pass_side = 0
             self._slow_tick_streak = 0
+            self._stuck_ticks = 0
         self._last_tick = tick
 
         speed_mps = float(getattr(observation, "speed_mps", 0.0))
@@ -993,6 +996,21 @@ class Driver:
                 corner_weight = min(1.0, (abs(steering) - 0.08) / 0.22)
                 grip_scale = 1.0 - corner_weight * (1.0 - float(np.sqrt(max(0.45, float(grip)))))
                 target_speed = min(target_speed, max(0.8, target_speed * grip_scale))
+
+        # Pit-safe stall recovery: prevent 20 s <0.25 m/s DNF if wedged against a barrier or stopped car.
+        pit_status = str(getattr(situation, "pit_status", "none") or "none").lower() if situation is not None else "none"
+        if pit_status not in ("none", ""):
+            self._stuck_ticks = 0
+        elif tick > 40 and speed_mps < 0.25:
+            self._stuck_ticks += 1
+            if self._stuck_ticks >= 25:
+                phase_idx = (self._stuck_ticks - 25) // 25
+                base_sign = self._pass_side if self._pass_side != 0 else (1 if steering >= 0.0 else -1)
+                escape_sign = base_sign if (phase_idx % 2 == 0) else -base_sign
+                steering = float(escape_sign * STEER_LIMIT)
+                target_speed = max(target_speed, 2.4)
+        elif speed_mps >= 0.60:
+            self._stuck_ticks = 0
 
         pit_request, pit_compound = self._decide_pit(observation)
         action = Action(
