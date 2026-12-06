@@ -398,6 +398,10 @@ class Driver:
                 f"Supply a weights directory containing {V3_MANIFEST_FILE}, {V2_MANIFEST_FILE}, or {CHECKPOINT_FILE}"
             )
         weights_dir = Path(weights_dir)
+        try:
+            torch.set_num_threads(1)
+        except Exception:
+            pass
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         if device.type == "cuda":
             torch.backends.cuda.matmul.allow_tf32 = True
