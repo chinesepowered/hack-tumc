@@ -425,9 +425,10 @@ def _radar_assist(
 
         can_pass = (pass_side == 1 and not left_blocked) or (pass_side == -1 and not right_blocked)
 
-        # Lateral clearance target is ~0.78 m (car 0.31m + opp 0.31m + 0.16m buffer).
+        # Lateral clearance target is ~0.78 m (or 0.85 m when lapping a much slower car).
         # Pure additive nudge so the vision model's wall-avoidance steering always wins near track edges.
-        lat_clear = (lat * pass_side) <= -0.78
+        clear_thresh = 0.85 if closing > 1.2 else 0.78
+        lat_clear = (lat * pass_side) <= -clear_thresh
         if can_pass and not lat_clear and abs(steering) < 0.22 and (closing > 0.05 or lon < 3.8):
             urgency = float(np.clip((6.0 - lon) / 3.8, 0.25, 1.0))
             lat_overlap = float(np.clip((0.80 + lat * pass_side) / 0.80, 0.25, 1.20))
@@ -768,7 +769,9 @@ class Driver:
         wear_val: float,
         has_wear: float,
         is_race: float,
+        use_flip_tta: bool | None = None,
     ) -> tuple[float, float, float, float, float]:
+        tta = self._use_flip_tta if use_flip_tta is None else use_flip_tta
         img = preprocess_frame_numpy(
             frame,
             target_height=self._input_height,
@@ -780,7 +783,7 @@ class Driver:
             dtype=torch.float32,
             device=self._device,
         )
-        if self._use_flip_tta:
+        if tta:
             img_in = torch.cat((img, img.flip(-1)), dim=0)
             sc_in = scalars.expand(2, -1)
         else:
@@ -793,7 +796,7 @@ class Driver:
         for m, w, has_aux in self._models:
             if has_aux:
                 out, aux = m(img_in, sc_in, return_aux=True)
-                if self._use_flip_tta:
+                if tta:
                     acc[0] += (0.5 * w) * (out[0, 0] - out[1, 0])
                     acc[1] += (0.5 * w) * (out[0, 1] + out[1, 1])
                     acc[2] += (0.5 * w) * (aux[0, 0] - aux[1, 0])
@@ -806,7 +809,7 @@ class Driver:
                 aux_weight_sum += w
             else:
                 out = m(img_in, sc_in, return_aux=False)
-                if self._use_flip_tta:
+                if tta:
                     acc[0] += (0.5 * w) * (out[0, 0] - out[1, 0])
                     acc[1] += (0.5 * w) * (out[0, 1] + out[1, 1])
                 else:
@@ -906,9 +909,12 @@ class Driver:
             speed_feat, nn_wear, nn_has_wear, nn_is_race = 0.0, 0.0, 0.0, 0.0
         else:
             speed_feat, nn_wear, nn_has_wear, nn_is_race = speed_mps / SPEED_SCALE, wear_val, has_wear, is_race
+        # In multi-car Race mode, drop flip-TTA (B=1) to shave ~3-5 ms/tick and avoid 50 ms contention spikes;
+        # keep full flip-TTA in solo Qualifying where contention is absent.
+        use_tta_now = self._use_flip_tta and (phase != "race")
         with torch.inference_mode():
             steer_norm, speed_norm, curv_sum, rec_logit_sum, aux_weight_sum = self._forward_tier(
-                observation.frame, speed_feat, nn_wear, nn_has_wear, nn_is_race
+                observation.frame, speed_feat, nn_wear, nn_has_wear, nn_is_race, use_flip_tta=use_tta_now
             )
 
         steering = float(np.clip(steer_norm * STEER_SCALE, -STEER_LIMIT, STEER_LIMIT))
