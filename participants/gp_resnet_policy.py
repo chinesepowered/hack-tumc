@@ -426,32 +426,37 @@ def _radar_assist(
 
         can_pass = (pass_side == 1 and not left_blocked) or (pass_side == -1 and not right_blocked)
 
-        # Only initiate overtakes on straights / gentle sweeps (|steer| < 0.09); in corners hold
+        # Only initiate overtakes on straights / gentle sweeps (|steer| < 0.10); in corners hold
         # cleanly behind slow cars rather than diving into narrow apexes and risking at-fault contact.
-        clear_thresh = 0.88
+        clear_thresh = 0.85
         lat_clear = (lat * pass_side) <= -clear_thresh
-        if can_pass and not lat_clear and abs(steering) < 0.09 and (closing > 0.05 or lon < 4.5):
-            urgency = float(np.clip((7.0 - lon) / 4.2, 0.25, 1.0))
-            lat_overlap = float(np.clip((0.90 + lat * pass_side) / 0.90, 0.25, 1.20))
-            v_eff = max(speed_mps, 2.2)
-            grip_steer_cap = min(0.11, math.atan(4.5 * WHEELBASE_M / (v_eff * v_eff)))
-            nudge = min(grip_steer_cap, 0.11 * urgency * lat_overlap)
+        if can_pass and not lat_clear and abs(steering) < 0.10 and (closing > 0.05 or lon < 4.5):
+            urgency = float(np.clip((7.0 - lon) / 4.2, 0.30, 1.0))
+            lat_overlap = float(np.clip((0.90 + lat * pass_side) / 0.90, 0.30, 1.25))
+            v_eff = max(speed_mps, 1.9)
+            nudge_cap = 0.15 if speed_mps < 3.5 else 0.11
+            grip_steer_cap = min(nudge_cap, math.atan(4.5 * WHEELBASE_M / (v_eff * v_eff)))
+            nudge = min(grip_steer_cap, nudge_cap * urgency * lat_overlap)
             steering = float(np.clip(steering + pass_side * nudge, -STEER_LIMIT, STEER_LIMIT))
 
-        # Physics braking-distance speed matching when still overlapping the opponent's lane:
-        # NO 1.6-1.9 m/s speed floor — always match/stay behind crawling cars until laterally clear.
-        if abs(lat) < 0.68:
-            d_req = max(0.0, (speed_mps * speed_mps - v_opp * v_opp) / (2.0 * 3.4)) + 1.85
-            if lon < 1.60 and abs(lat) < 0.62:
+        # Physics braking-distance speed matching (NO closing>0.05 gate inside 3.0m so we never
+        # ping-pong 2.5->8.5->2.5 m/s into a slow car's bumper, and NO 1.6 m/s speed floor).
+        if abs(lat) < 0.65:
+            d_req = max(0.0, (speed_mps * speed_mps - v_opp * v_opp) / (2.0 * 3.4)) + 1.95
+            if lon < 1.80:
                 safe_v = max(0.25, v_opp - 0.50)
                 target_speed = min(target_speed, safe_v)
-            elif lon < 2.50:
+            elif lon < 2.90:
                 safe_v = max(0.35, v_opp - 0.25)
                 target_speed = min(target_speed, safe_v)
             elif closing > 0.05 and lon < d_req + 1.00:
                 blend = float(np.clip((d_req + 1.00 - lon) / 1.40, 0.0, 1.0))
-                safe_v = target_speed * (1.0 - blend) + max(0.40, v_opp - 0.10) * blend
+                safe_v = target_speed * (1.0 - blend) + max(0.40, v_opp - 0.15) * blend
                 target_speed = min(target_speed, safe_v)
+        elif abs(lat) < 0.85 and lon < 3.00:
+            # Passing buffer band: overtake smoothly at +1.8 m/s delta instead of lunging to 8.5 m/s
+            # right beside a slow car's rear quarter if the vision model pulls back toward centerline.
+            target_speed = min(target_speed, max(2.0, v_opp + 1.8))
     else:
         pass_side = 0
 
