@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import deque
 import json
+import os
 from pathlib import Path
 from typing import Any
 
@@ -290,8 +291,15 @@ class Driver:
             self._max_speed_cap = float(meta.get("max_speed_cap", 7.4))
             entries = meta["members"]
             total_w = sum(float(e.get("weight", 1.0)) for e in entries)
+            weights_root = Path(os.path.abspath(weights_dir))
             for entry in entries:
-                ckpt_path = weights_dir / entry["file"]
+                member_rel = str(entry["file"])
+                member_path = Path(member_rel)
+                if member_path.is_absolute() or ".." in member_path.parts:
+                    raise ValueError(f"Ensemble member path escapes weights_dir: {member_rel}")
+                ckpt_path = Path(os.path.abspath(weights_root / member_path))
+                if not ckpt_path.is_relative_to(weights_root):
+                    raise ValueError(f"Ensemble member path escapes weights_dir: {member_rel}")
                 if not ckpt_path.is_file():
                     raise FileNotFoundError(f"Missing ensemble member {ckpt_path}")
                 payload = torch.load(ckpt_path, map_location=torch.device("cpu"), weights_only=True)
