@@ -402,7 +402,7 @@ def _radar_assist(
             if abs(lat) < alongside_abs_lat:
                 alongside_abs_lat = abs(lat)
                 alongside_opp = opp
-        if 0.0 < lon < 6.5 and abs(lat) < 0.95:
+        if 0.0 < lon < 8.0 and abs(lat) < 0.95:
             if lon < closest_ahead_long:
                 closest_ahead_long = lon
                 closest_ahead = opp
@@ -412,6 +412,7 @@ def _radar_assist(
         lon = _get(closest_ahead, "longitudinal_m")
         lat = _get(closest_ahead, "lateral_m")
         closing = _get(closest_ahead, "closing_speed_mps")
+        v_opp = max(0.0, speed_mps - closing)
 
         # Choose and commit to a passing side with hysteresis so we don't oscillate around lat=0
         if pass_side == 0:
@@ -420,36 +421,36 @@ def _radar_assist(
             pass_side = -1
         elif pass_side == -1 and right_blocked and not left_blocked:
             pass_side = 1
-        elif lon > 4.0 and abs(lat) > 0.25:
+        elif lon > 4.5 and abs(lat) > 0.25:
             pass_side = 1 if lat <= 0.0 else -1
 
         can_pass = (pass_side == 1 and not left_blocked) or (pass_side == -1 and not right_blocked)
 
-        # Lateral clearance target is ~0.78 m (or 0.85 m when lapping a much slower car).
-        # Pure additive nudge so the vision model's wall-avoidance steering always wins near track edges.
-        clear_thresh = 0.85 if closing > 1.2 else 0.78
+        # Only initiate overtakes on straights / gentle sweeps (|steer| < 0.09); in corners hold
+        # cleanly behind slow cars rather than diving into narrow apexes and risking at-fault contact.
+        clear_thresh = 0.88
         lat_clear = (lat * pass_side) <= -clear_thresh
-        if can_pass and not lat_clear and abs(steering) < 0.22 and (closing > 0.05 or lon < 3.8):
-            urgency = float(np.clip((6.0 - lon) / 3.8, 0.25, 1.0))
-            lat_overlap = float(np.clip((0.80 + lat * pass_side) / 0.80, 0.25, 1.20))
+        if can_pass and not lat_clear and abs(steering) < 0.09 and (closing > 0.05 or lon < 4.5):
+            urgency = float(np.clip((7.0 - lon) / 4.2, 0.25, 1.0))
+            lat_overlap = float(np.clip((0.90 + lat * pass_side) / 0.90, 0.25, 1.20))
             v_eff = max(speed_mps, 2.2)
-            grip_steer_cap = min(0.13, math.atan(5.0 * WHEELBASE_M / (v_eff * v_eff)))
-            nudge = min(grip_steer_cap, 0.12 * urgency * lat_overlap)
+            grip_steer_cap = min(0.11, math.atan(4.5 * WHEELBASE_M / (v_eff * v_eff)))
+            nudge = min(grip_steer_cap, 0.11 * urgency * lat_overlap)
             steering = float(np.clip(steering + pass_side * nudge, -STEER_LIMIT, STEER_LIMIT))
 
-        # Physics braking-distance speed matching when still overlapping the opponent's lane
-        if abs(lat) < 0.65 and closing > 0.05:
-            v_opp = max(0.0, speed_mps - closing)
-            d_req = max(0.0, (speed_mps * speed_mps - v_opp * v_opp) / (2.0 * 5.2)) + 1.25
-            if lon < 1.35 and abs(lat) < 0.50:
-                safe_v = max(1.6, v_opp - 0.2) if can_pass else max(0.2, v_opp - 0.5)
+        # Physics braking-distance speed matching when still overlapping the opponent's lane:
+        # NO 1.6-1.9 m/s speed floor — always match/stay behind crawling cars until laterally clear.
+        if abs(lat) < 0.68:
+            d_req = max(0.0, (speed_mps * speed_mps - v_opp * v_opp) / (2.0 * 3.4)) + 1.85
+            if lon < 1.60 and abs(lat) < 0.62:
+                safe_v = max(0.25, v_opp - 0.50)
                 target_speed = min(target_speed, safe_v)
-            elif lon < 2.00:
-                safe_v = max(1.9, v_opp - 0.2) if can_pass else max(0.4, v_opp - 0.4)
+            elif lon < 2.50:
+                safe_v = max(0.35, v_opp - 0.25)
                 target_speed = min(target_speed, safe_v)
-            elif lon < d_req + 0.75:
-                blend = float(np.clip((d_req + 0.75 - lon) / 1.05, 0.0, 1.0))
-                safe_v = target_speed * (1.0 - blend) + max(1.7, v_opp) * blend
+            elif closing > 0.05 and lon < d_req + 1.00:
+                blend = float(np.clip((d_req + 1.00 - lon) / 1.40, 0.0, 1.0))
+                safe_v = target_speed * (1.0 - blend) + max(0.40, v_opp - 0.10) * blend
                 target_speed = min(target_speed, safe_v)
     else:
         pass_side = 0
@@ -457,9 +458,9 @@ def _radar_assist(
     # Side-by-side door-clearance guard: don't drift back into an opponent while alongside
     if alongside_opp is not None:
         lat = _get(alongside_opp, "lateral_m")
-        if abs(lat) < 0.68:
+        if abs(lat) < 0.78:
             away = -1.0 if lat > 0.0 else 1.0
-            nudge = min(0.06, 0.11 * (0.68 - abs(lat)))
+            nudge = min(0.06, 0.11 * (0.78 - abs(lat)))
             steering = float(np.clip(steering + away * nudge, -STEER_LIMIT, STEER_LIMIT))
 
     return steering, target_speed, pass_side
