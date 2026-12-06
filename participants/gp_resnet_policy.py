@@ -400,6 +400,13 @@ class Driver:
                 raw_files = entry.get("files") or [entry["file"]]
                 if not isinstance(raw_files, list) or not raw_files:
                     raise ValueError("Ensemble member entry must define 'file' or non-empty 'files'")
+                entry_arch = str(entry.get("arch", ""))
+                # On CPU fallback (e.g. single-threaded worker), keep lightweight ResNet members
+                # so every tick stays well under the 50 ms race / 100 ms practice deadline.
+                if device.type == "cpu" and entry_arch.startswith("convnext") and any(
+                    not str(e.get("arch", "")).startswith("convnext") for e in entries
+                ):
+                    continue
                 payload: dict[str, Any] | None = None
                 raw_state: dict[str, torch.Tensor] = {}
                 for raw_file in raw_files:
@@ -435,7 +442,9 @@ class Driver:
                     )
                 model.eval()
                 model.to(device)
-                models.append((model, float(entry.get("weight", 1.0)) / total_w, has_aux))
+                models.append((model, float(entry.get("weight", 1.0)), has_aux))
+            w_sum = sum(w for _, w, _ in models) or 1.0
+            models = [(m, w / w_sum, aux) for m, w, aux in models]
         else:
             ckpt_path = weights_dir / CHECKPOINT_FILE
             if not ckpt_path.is_file():
@@ -466,13 +475,28 @@ class Driver:
         self._models = models
         self._recent_base_speeds.clear()
 
-        # Warmup forward pass during load() matching runtime batch size (2 if TTA, else 1)
-        bsz = 2 if self._use_flip_tta else 1
+        # Full end-to-end warmup during load() (preprocessing + flip TTA + bf16 autocast + models)
+        # so tick 0 has zero cold-start CUDA kernel / allocator latency spike.
+        dummy_raw = np.zeros((240, 320, 3), dtype=np.uint8)
         with torch.inference_mode():
-            dummy_img = torch.zeros((bsz, 3, self._input_height, self._input_width), dtype=torch.float32, device=device)
-            dummy_sc = torch.zeros((bsz, NUM_SCALAR_FEATURES), dtype=torch.float32, device=device)
-            for m, _, has_aux in self._models:
-                _ = m(dummy_img, dummy_sc, return_aux=has_aux)
+            for _ in range(3):
+                w_img = preprocess_frame_numpy(
+                    dummy_raw, target_height=self._input_height, target_width=self._input_width
+                ).to(device, non_blocking=False)
+                w_sc = torch.zeros((1, NUM_SCALAR_FEATURES), dtype=torch.float32, device=device)
+                if self._use_flip_tta:
+                    w_img_in = torch.cat((w_img, w_img.flip(-1)), dim=0)
+                    w_sc_in = w_sc.expand(2, -1)
+                else:
+                    w_img_in = w_img
+                    w_sc_in = w_sc
+                if device.type == "cuda":
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        for m, _, has_aux in self._models:
+                            _ = m(w_img_in, w_sc_in, return_aux=has_aux)
+                else:
+                    for m, _, has_aux in self._models:
+                        _ = m(w_img_in, w_sc_in, return_aux=has_aux)
             if device.type == "cuda":
                 torch.cuda.synchronize()
 
@@ -552,28 +576,34 @@ class Driver:
             curv_sum = 0.0
             rec_logit_sum = 0.0
             aux_weight_sum = 0.0
-            for m, w, has_aux in self._models:
-                if has_aux:
-                    out, aux = m(img_in, sc_in, return_aux=True)
-                    if self._use_flip_tta:
-                        steer_norm += w * 0.5 * float(out[0, 0].item() - out[1, 0].item())
-                        speed_norm += w * 0.5 * float(out[0, 1].item() + out[1, 1].item())
-                        curv_sum += w * 0.5 * float(aux[0, 0].item() - aux[1, 0].item())
-                        rec_logit_sum += w * 0.5 * float(aux[0, 1].item() + aux[1, 1].item())
+            ctx = (
+                torch.amp.autocast("cuda", dtype=torch.bfloat16)
+                if self._device.type == "cuda"
+                else torch.inference_mode()
+            )
+            with ctx:
+                for m, w, has_aux in self._models:
+                    if has_aux:
+                        out, aux = m(img_in, sc_in, return_aux=True)
+                        if self._use_flip_tta:
+                            steer_norm += w * 0.5 * float(out[0, 0].item() - out[1, 0].item())
+                            speed_norm += w * 0.5 * float(out[0, 1].item() + out[1, 1].item())
+                            curv_sum += w * 0.5 * float(aux[0, 0].item() - aux[1, 0].item())
+                            rec_logit_sum += w * 0.5 * float(aux[0, 1].item() + aux[1, 1].item())
+                        else:
+                            steer_norm += w * float(out[0, 0].item())
+                            speed_norm += w * float(out[0, 1].item())
+                            curv_sum += w * float(aux[0, 0].item())
+                            rec_logit_sum += w * float(aux[0, 1].item())
+                        aux_weight_sum += w
                     else:
-                        steer_norm += w * float(out[0, 0].item())
-                        speed_norm += w * float(out[0, 1].item())
-                        curv_sum += w * float(aux[0, 0].item())
-                        rec_logit_sum += w * float(aux[0, 1].item())
-                    aux_weight_sum += w
-                else:
-                    out = m(img_in, sc_in, return_aux=False)
-                    if self._use_flip_tta:
-                        steer_norm += w * 0.5 * float(out[0, 0].item() - out[1, 0].item())
-                        speed_norm += w * 0.5 * float(out[0, 1].item() + out[1, 1].item())
-                    else:
-                        steer_norm += w * float(out[0, 0].item())
-                        speed_norm += w * float(out[0, 1].item())
+                        out = m(img_in, sc_in, return_aux=False)
+                        if self._use_flip_tta:
+                            steer_norm += w * 0.5 * float(out[0, 0].item() - out[1, 0].item())
+                            speed_norm += w * 0.5 * float(out[0, 1].item() + out[1, 1].item())
+                        else:
+                            steer_norm += w * float(out[0, 0].item())
+                            speed_norm += w * float(out[0, 1].item())
 
         steering = float(np.clip(steer_norm * STEER_SCALE, -STEER_LIMIT, STEER_LIMIT))
         raw_base_speed = float(np.clip(speed_norm * SPEED_SCALE, 0.8, self._max_speed_cap))
