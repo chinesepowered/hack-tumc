@@ -383,19 +383,28 @@ class Driver:
             total_w = sum(float(e.get("weight", 1.0)) for e in entries)
             weights_root = Path(os.path.abspath(weights_dir))
             for entry in entries:
-                member_rel = str(entry["file"])
-                member_path = Path(member_rel)
-                if member_path.is_absolute() or ".." in member_path.parts:
-                    raise ValueError(f"Ensemble member path escapes weights_dir: {member_rel}")
-                ckpt_path = Path(os.path.abspath(weights_root / member_path))
-                if not ckpt_path.is_relative_to(weights_root):
-                    raise ValueError(f"Ensemble member path escapes weights_dir: {member_rel}")
-                if not ckpt_path.is_file():
-                    raise FileNotFoundError(f"Missing ensemble member {ckpt_path}")
-                payload = torch.load(ckpt_path, map_location=torch.device("cpu"), weights_only=True)
+                raw_files = entry.get("files") or [entry["file"]]
+                if not isinstance(raw_files, list) or not raw_files:
+                    raise ValueError("Ensemble member entry must define 'file' or non-empty 'files'")
+                payload: dict[str, Any] | None = None
+                raw_state: dict[str, torch.Tensor] = {}
+                for raw_file in raw_files:
+                    member_rel = str(raw_file)
+                    member_path = Path(member_rel)
+                    if member_path.is_absolute() or ".." in member_path.parts:
+                        raise ValueError(f"Ensemble member path escapes weights_dir: {member_rel}")
+                    ckpt_path = Path(os.path.abspath(weights_root / member_path))
+                    if not ckpt_path.is_relative_to(weights_root):
+                        raise ValueError(f"Ensemble member path escapes weights_dir: {member_rel}")
+                    if not ckpt_path.is_file():
+                        raise FileNotFoundError(f"Missing ensemble member {ckpt_path}")
+                    part = torch.load(ckpt_path, map_location=torch.device("cpu"), weights_only=True)
+                    if payload is None:
+                        payload = part
+                    raw_state.update(part["state_dict"])
+                assert payload is not None
                 arch = str(payload.get("arch", entry.get("arch", "resnet18-l3")))
                 grid = tuple(int(g) for g in payload.get("spatial_grid", (6, 12)))
-                raw_state = payload["state_dict"]
                 has_aux = any(k.startswith("aux_head.") for k in raw_state)
                 if arch.startswith("convnext"):
                     model: nn.Module = GrandPrixConvNeXt(spatial_grid=grid, dropout=0.0)
